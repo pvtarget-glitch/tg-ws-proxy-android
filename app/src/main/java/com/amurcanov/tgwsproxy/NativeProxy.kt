@@ -24,6 +24,7 @@ interface ProxyLibrary : Library {
     fun SetProxyProtocol(v: Int)
     fun GetSecretWithPrefix(): Pointer?
     fun GetStats(): Pointer?
+    fun ProbeRoutesJSON(): Pointer?
     fun FreeString(p: Pointer)
 }
 
@@ -94,8 +95,14 @@ object NativeProxy {
 
     fun getStats(): String? {
         val ptr = ProxyLibrary.INSTANCE.GetStats() ?: return null
-        val res = ptr.getString(0)
-        ProxyLibrary.INSTANCE.FreeString(ptr)
-        return res
+        return try { ptr.getString(0) } finally { ProxyLibrary.INSTANCE.FreeString(ptr) }
+    }
+
+    /** WebSocket reachability only; does not establish media download health.
+     * Call from Dispatchers.IO to keep the Android UI responsive.
+     */
+    fun probeRoutesJson(): String? {
+        val ptr = ProxyLibrary.INSTANCE.ProbeRoutesJSON() ?: return null
+        return try { ptr.getString(0) } finally { ProxyLibrary.INSTANCE.FreeString(ptr) }
     }
 }
