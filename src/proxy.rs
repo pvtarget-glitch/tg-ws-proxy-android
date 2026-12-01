@@ -91,6 +91,20 @@ pub fn ws_domains(dc: i32, is_media: bool) -> Vec<String> {
     }
 }
 
+/// Keep legacy chat workers compatible; media has an explicit, distinct
+/// endpoint. The bundled Worker restricts routing to Telegram hostnames.
+pub fn worker_ws_path(dc: i32, is_media: bool, fallback_dst: &str) -> Option<String> {
+    let effective = DC_OVERRIDES.get(&dc).copied().unwrap_or(dc);
+    if !(1..=5).contains(&effective) {
+        return None;
+    }
+    if is_media {
+        Some(format!("/kws{}-1", effective))
+    } else {
+        Some(format!("/apiws?dst={}&dc={}", fallback_dst, dc))
+    }
+}
+
 pub fn ws_path_for(is_test: bool) -> &'static str {
     if is_test {
         WS_PATH_TEST
@@ -771,8 +785,7 @@ impl CfWorkerPool {
         fallback_dst: String,
         dc: i32,
     ) -> Option<(RawWebSocket, String)> {
-        let query = format!("dst={}&dc={}", fallback_dst, dc);
-        let path = format!("/apiws?{}", query);
+        let path = worker_ws_path(dc, false, &fallback_dst)?;
         let targets: Vec<crate::cf_routes::Target> = self
             .available_domains(worker_domains)
             .await
@@ -1704,8 +1717,12 @@ where
             );
             Some((ws, worker_domain))
         } else {
-            let query = format!("dst={}&dc={}", fallback_dst, dc);
-            let path = format!("/apiws?{}", query);
+            let Some(path) = worker_ws_path(dc, is_media, &fallback_dst) else {
+                lwarn!("ARCH CF_WORKER event=unsupported_dc dc={} media={}", dc, is_media);
+                return false;
+            };
+            ldebug!("ARCH CF_WORKER event=route dc={} media={} path={}", dc, is_media,
+                if is_media { path.as_str() } else { "/apiws" });
             let mut candidates = pools.cf_worker.available_domains(worker_domains.clone()).await;
             candidates.sort_by_key(|d| !is_personal_worker(d));
             linfo!(

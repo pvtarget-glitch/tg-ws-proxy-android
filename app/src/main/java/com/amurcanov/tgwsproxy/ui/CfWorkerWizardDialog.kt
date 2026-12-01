@@ -106,7 +106,8 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                     }
                     2 -> {
                         Text("2. Код Worker", fontWeight = FontWeight.Bold)
-                        Text("Администратор заменяет код Hello World и нажимает Deploy. Шаблон принимает только WebSocket-соединения к указанным Telegram DC, не произвольные адреса.")
+                        Text("Администратор заменяет код Hello World и нажимает Deploy. Шаблон 1.2.6.0 поддерживает отдельные маршруты чатов и медиа и принимает только адреса Telegram DC.")
+                        Text("Если Worker уже создан в предыдущей версии приложения, совершеннолетнему администратору необходимо заменить его код новым шаблоном и повторно выполнить Deploy. Обновление APK само по себе не обновляет удалённый Worker.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("Worker доступен по публичному адресу; возможны лимиты и расходы по тарифу аккаунта. Не публикуйте его адрес без необходимости.", style = MaterialTheme.typography.bodySmall)
                         Button(modifier = Modifier.fillMaxWidth(), enabled = adminConfirmed, onClick = {
                             try {
@@ -132,7 +133,7 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                             supportingText = { Text("HTTPS, без пути и параметров.") },
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Text("Сохранение включит CF и экспериментальную передачу медиа. Проверка HTTP 101 подтверждает только доступность WebSocket, не скорость или загрузку файлов.", style = MaterialTheme.typography.bodySmall)
+                        Text("Сохранение включит личный Worker для медиа. Проверка отдельно проверяет WebSocket чатов и медиа; HTTP 101 не гарантирует загрузку файлов.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Button(
                             enabled = !busy && domain != null,
                             modifier = Modifier.fillMaxWidth(),
@@ -149,9 +150,16 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                                         } != null else false
                                         val raw = withContext(Dispatchers.IO) { NativeProxy.probeCfWorkerJson(selected) }
                                         val report = JSONObject(raw ?: "{}")
-                                        val result = if (report.optBoolean("ok"))
-                                            "WebSocket доступен (HTTP 101, " + report.optLong("elapsed_ms") + " мс). Медиа не проверены."
-                                        else "Не удалось подтвердить WebSocket: " + report.optString("detail", "нет ответа")
+                                        fun describeRoute(name: String, key: String): String {
+                                            val route = report.optJSONObject(key)
+                                                ?: return name + ": " + report.optString("detail", "нет ответа")
+                                            return name + ": " + if (route.optBoolean("ok"))
+                                                "HTTP 101 (" + route.optLong("elapsed_ms") + " мс)"
+                                            else route.optString("detail", "нет ответа")
+                                        }
+                                        val result = describeRoute("Чаты", "chat") + "\n" +
+                                            describeRoute("Медиа", "media") + "\n" +
+                                            "Полная загрузка файлов не проверена."
                                         val saved = if (applied) "Сохранён и применён."
                                             else if (!active) "Сохранён. Будет применён при запуске прокси."
                                             else "Сохранён. Применение в активном прокси не подтверждено; перезапустите его."

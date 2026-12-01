@@ -2,7 +2,7 @@
 //! This checks the WebSocket handshake only, NOT full MTProto/media delivery.
 //! No route preferences, cool-downs, or proxy settings are changed.
 use crate::config::{CFPROXY, CFPROXY_ENABLED, DC_OPT, WS_PATH};
-use crate::proxy::{resolve_configured_target, resolve_fallback_target, ws_domains};
+use crate::proxy::{resolve_configured_target, resolve_fallback_target, worker_ws_path, ws_domains};
 use crate::ws::{ws_connect_builtin_any, ws_connect_cf, ws_connect_once_full};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -101,23 +101,33 @@ pub async fn probe_cf_worker(domain: &str) -> String {
     if !valid {
         return serde_json::json!({"ok": false, "detail": "invalid_domain"}).to_string();
     }
-    let started = Instant::now();
-    let dst = resolve_fallback_target(2, false, false);
-    let path = format!("{}?dst={}&dc=2", WS_PATH, dst);
-    let budget = Duration::from_secs(5);
-    let result = tokio::time::timeout(budget,
-        ws_connect_once_full(domain, domain, &path, budget, None, true)).await;
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let (ok, detail) = match result {
-        Ok(Ok(ws)) => {
-            let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
-            (true, "http_101".to_owned())
-        }
-        Ok(Err(err)) => (false, err.compact()),
-        Err(_) => (false, "timeout".to_owned()),
-    };
+    async fn probe(domain: &str, media: bool) -> (bool, String, u64) {
+        let started = Instant::now();
+        let dst = resolve_fallback_target(2, media, false);
+        let Some(path) = worker_ws_path(2, media, &dst) else {
+            return (false, "unsupported_dc".into(), 0);
+        };
+        let budget = Duration::from_secs(5);
+        let result = tokio::time::timeout(budget,
+            ws_connect_once_full(domain, domain, &path, budget, None, true)).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let (ok, detail) = match result {
+            Ok(Ok(ws)) => {
+                let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
+                (true, "http_101".to_owned())
+            }
+            Ok(Err(err)) => (false, err.compact()),
+            Err(_) => (false, "timeout".to_owned()),
+        };
+        (ok, detail, elapsed_ms)
+    }
+    let (chat, media) = tokio::join!(probe(domain, false), probe(domain, true));
     serde_json::json!({
-        "ok": ok, "detail": detail, "elapsed_ms": elapsed_ms,
+        "ok": chat.0 && media.0,
+        "detail": format!("chat: {}; media: {}", chat.1, media.1),
+        "elapsed_ms": chat.2.max(media.2),
+        "chat": {"ok": chat.0, "detail": chat.1, "elapsed_ms": chat.2},
+        "media": {"ok": media.0, "detail": media.1, "elapsed_ms": media.2},
         "scope": "websocket_handshake_only", "full_media_download_verified": false
     }).to_string()
 }

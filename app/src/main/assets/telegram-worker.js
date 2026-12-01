@@ -1,24 +1,56 @@
 // Fixed-destination WebSocket relay for an eligible account administrator.
 // Does not forward a user-provided destination, cookies or credentials.
 // Runtime API: https://developers.cloudflare.com/workers/runtime-apis/websockets/
+// Only these Telegram hostnames are permitted, regardless of request input.
+function selectTarget(url, header) {
+  let target = null;
+  const path = url.pathname;
+  const kws = /^\/kws([1-5])(-1)?$/.exec(path);
+  const dcPath = /^\/dc([1-5])(m)?$/.exec(path);
+  if (kws || dcPath) {
+    const m = kws || dcPath;
+    target = "kws" + m[1] + (m[2] ? "-1" : "") + ".web.telegram.org";
+  } else if (path === "/apiws") {
+    // Compatibility with older Android chat clients. dst is never trusted.
+    const raw = url.searchParams.get("dc");
+    if (raw !== null) {
+      const match = /^(203|[1-5])(m)?$/.exec(raw);
+      if (!match) return null;
+      const id = match[1] === "203" ? "2" : match[1];
+      const media = match[2] || ["1", "true"].includes(url.searchParams.get("media"));
+      target = "kws" + id + (media ? "-1" : "") + ".web.telegram.org";
+    }
+  } else {
+    return null;
+  }
+  if (header !== null) {
+    const host = header.trim().toLowerCase();
+    if (!/^kws[1-5](?:-1)?\.web\.telegram\.org$/.test(host)) return null;
+    if (target !== null && target !== host) return null;
+    target = host;
+  }
+  return target;
+}
+
 export default {
   async fetch(request) {
     const url = new URL(request.url);
-    if (request.method !== "GET" || url.pathname !== "/apiws")
-      return new Response("Not found", { status: 404 });
+    if (request.method !== "GET")
+      return new Response("Method not allowed", { status: 405 });
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("WebSocket required", { status: 426 });
-    const dc = url.searchParams.get("dc");
-    const id = dc === "203" ? "2" : dc;
-    if (!/^[1-5]$/.test(id || ""))
-      return new Response("Invalid DC", { status: 400 });
+    const targetHost = selectTarget(url, request.headers.get("X-Target-Host"));
+    if (!targetHost)
+      return new Response("Invalid Telegram route", { status: 400 });
 
-    // The existing Android client includes dst for legacy workers.
-    // Ignore it: the upstream is restricted to fixed Telegram hosts.
     let response;
     try {
-      response = await fetch("https://kws" + id + ".web.telegram.org/apiws", {
-        headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": "binary" },
+      response = await fetch("https://" + targetHost + "/apiws", {
+        headers: {
+          Upgrade: "websocket",
+          "Sec-WebSocket-Protocol": "binary",
+          Origin: "https://web.telegram.org"
+        },
         redirect: "manual"
       });
     } catch {
