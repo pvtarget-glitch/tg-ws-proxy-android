@@ -441,6 +441,19 @@ struct DohResponse {
 static DOH_CACHE: Lazy<parking_lot::RwLock<std::collections::HashMap<String, (String, Instant)>>> =
     Lazy::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
 
+// DNS results are tied to the active Android network. An address cached on
+// Wi-Fi must not be trusted blindly after switching to cellular (or back).
+pub fn clear_doh_cache() {
+    let count = DOH_CACHE.read().len();
+    DOH_CACHE.write().clear();
+    ldebug!("ARCH DNS event=cache_reset entries={}", count);
+}
+
+pub fn cached_doh_ip(domain: &str) -> Option<String> {
+    DOH_CACHE.read().get(domain)
+        .and_then(|(ip, expires)| (Instant::now() < *expires).then(|| ip.clone()))
+}
+
 fn pick_preferred_ip(candidates: &[String]) -> String {
     let mut fallback_v6 = String::new();
     for c in candidates {
@@ -460,10 +473,8 @@ fn pick_preferred_ip(candidates: &[String]) -> String {
 }
 
 pub async fn resolve_doh(domain: &str) -> Option<String> {
-    if let Some((ip, exp)) = DOH_CACHE.read().get(domain).cloned() {
-        if Instant::now() < exp {
-            return Some(ip);
-        }
+    if let Some(ip) = cached_doh_ip(domain) {
+        return Some(ip);
     }
 
     let endpoints = [
