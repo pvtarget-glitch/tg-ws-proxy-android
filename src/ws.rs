@@ -12,7 +12,7 @@ use crate::connection_manager::{
     AdmissionError, DialPurpose, BACKGROUND_QUEUE_TIMEOUT, CLIENT_QUEUE_TIMEOUT,
     DIRECT_SCHEDULER, MAX_PARALLEL_DIRECT_WS,
 };
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // Diagnostic IDs, never logged together with protocol payloads or keys.
@@ -993,6 +993,58 @@ pub async fn ws_connect_cf(
     ws_connect_inner(dial_addr, domain, path, timeout, None, secure, dpi).await
 }
 
+// Prefer IPv4 for domain-based dials, but retain an IPv6 fallback. A
+// cellular network can be IPv6-only (464XLAT), so IPv4-only is not safe.
+// Both DNS lookup and all connection attempts remain within the caller's
+// original timeout; a failed preferred family never blacklists the domain.
+fn partition_address_families(addrs: impl IntoIterator<Item = SocketAddr>)
+    -> (Vec<SocketAddr>, Vec<SocketAddr>)
+{
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv4() { v4.push(addr); } else { v6.push(addr); }
+    }
+    (v4, v6)
+}
+
+async fn connect_tcp_ipv4_preferred(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return TcpStream::connect(SocketAddr::new(ip, port)).await;
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let (ipv4, ipv6) = partition_address_families(addrs);
+    ldebug!("ARCH DNS event=family_candidates host={} ipv4={} ipv6={}",
+        host, ipv4.len(), ipv6.len());
+
+    match (ipv4.is_empty(), ipv6.is_empty()) {
+        (true, true) => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound, "DNS returned no socket addresses"
+        )),
+        (false, true) => TcpStream::connect(ipv4.as_slice()).await,
+        (true, false) => TcpStream::connect(ipv6.as_slice()).await,
+        (false, false) => {
+            let v4_future = TcpStream::connect(ipv4.as_slice());
+            let v6_future = async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                TcpStream::connect(ipv6.as_slice()).await
+            };
+            tokio::pin!(v4_future);
+            tokio::pin!(v6_future);
+            tokio::select! {
+                first = &mut v4_future => match first {
+                    Ok(stream) => Ok(stream),
+                    Err(_) => v6_future.await,
+                },
+                fallback = &mut v6_future => match fallback {
+                    Ok(stream) => Ok(stream),
+                    Err(_) => v4_future.await,
+                }
+            }
+        }
+    }
+}
+
 async fn ws_connect_inner(
     dial_addr: &str,
     domain: &str,
@@ -1007,16 +1059,12 @@ async fn ws_connect_inner(
     }
     let path = if path.is_empty() { WS_PATH } else { path };
     let port = ws_port(secure);
-    let target_addr = match dial_addr.parse::<std::net::Ipv6Addr>() {
-        Ok(_) => format!("[{}]:{}", dial_addr, port),
-        Err(_) => format!("{}:{}", dial_addr, port),
-    };
 
     let dial_id = NEXT_DIAL_ID.fetch_add(1, Ordering::Relaxed);
     ldebug!("RC3 DIAL id={} event=start transport={} timeout_ms={}", dial_id,
         if secure { "tls" } else { "plain" }, timeout.as_millis());
     let started = std::time::Instant::now();
-    let raw_conn = match tokio::time::timeout(timeout, TcpStream::connect(&target_addr)).await {
+    let raw_conn = match tokio::time::timeout(timeout, connect_tcp_ipv4_preferred(dial_addr, port)).await {
         Ok(Ok(c)) => {
             ldebug!("RC3 DIAL id={} stage=tcp result=ok elapsed_ms={}", dial_id, started.elapsed().as_millis());
             c
@@ -1247,5 +1295,37 @@ mod rc4_diagnostics_tests {
     fn direct_backpressure_has_own_error_class() {
         assert_eq!(error_class(&WsError::Busy), "direct_dial_busy");
         assert_eq!(MAX_PARALLEL_DIRECT_WS, 4);
+    }
+}
+
+#[cfg(test)]
+mod ipv4_preferred_tests {
+    use super::*;
+    #[test]
+    fn address_families_preserve_order_within_each_family() {
+        let v6: SocketAddr = "[::1]:443".parse().unwrap();
+        let v4a: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let v4b: SocketAddr = "127.0.0.2:443".parse().unwrap();
+        let (a, b) = partition_address_families([v6, v4a, v4b]);
+        assert_eq!(a, vec![v4a, v4b]);
+        assert_eq!(b, vec![v6]);
+    }
+    #[tokio::test]
+    async fn literal_ipv4_connects_without_dns() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream = tokio::time::timeout(
+            Duration::from_secs(2), connect_tcp_ipv4_preferred("127.0.0.1", port)
+        ).await.unwrap().unwrap();
+        assert!(stream.peer_addr().unwrap().is_ipv4());
+    }
+    #[tokio::test]
+    async fn localhost_works_with_available_address_family() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2), connect_tcp_ipv4_preferred("localhost", port)
+        ).await.unwrap().unwrap();
+        assert!(result.peer_addr().unwrap().is_ipv4());
     }
 }
