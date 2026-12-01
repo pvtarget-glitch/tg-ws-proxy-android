@@ -458,7 +458,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                                         val result = withContext(Dispatchers.IO) {
                                             NativeProxy.autoDetectStrategy()
                                         }
-                                        result ?: "{\\"results\\":[],\\"recommended_id\\":\\"\\"}"
+                                        result ?: """{"results":[],"recommended_id":""}"""
                                     } catch (e: Exception) {
                                         Toast.makeText(context,
                                             "Автоподбор: ${e.javaClass.simpleName}",
