@@ -1,0 +1,284 @@
+//! On-demand strategy benchmark. A websocket PONG proves frame exchange,
+//! not that Telegram MTProto is authenticated or media downloads work.
+//! Independent options: never mutate global network flags during probes.
+use crate::config::*;
+use crate::proxy::{resolve_configured_target, resolve_fallback_target, ws_domains};
+use crate::ws::{ws_connect_explicit, RawWebSocket, WsError};
+use crate::{linfo, lwarn};
+use serde::Serialize;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+
+const DIAL_TIMEOUT: Duration = Duration::from_millis(3000);
+const PONG_TIMEOUT: Duration = Duration::from_millis(900);
+const PROBE_CONCURRENCY: usize = 2;
+
+#[derive(Clone, Debug)]
+struct Candidate {
+    id: &'static str,
+    name: &'static str,
+    host: String,
+    dial_ip: String,
+    secure: bool,
+    dpi_split: bool,
+    sni: Option<&'static str>,
+    cf: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StrategyResult {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub ok: bool,
+    pub handshake: bool,
+    pub latency_ms: u64,
+    pub status: &'static str,
+    pub detail: String,
+}
+
+#[derive(Serialize)]
+pub struct BenchmarkReport {
+    pub schema: &'static str,
+    pub scope: &'static str,
+    pub recommended_id: String,
+    pub applied_id: String,
+    pub full_media_download_verified: bool,
+    pub automatically_applied: bool,
+    pub results: Vec<StrategyResult>,
+}
+
+fn cf_domain() -> Option<String> {
+    let conf = CFPROXY.read();
+    let (users, _) = crate::cf_routes::split_user_domains(&conf.user_domain);
+    users.into_iter().next()
+        .or_else(|| (!conf.active.is_empty()).then(|| conf.active.clone()))
+        .or_else(|| conf.domains.first().cloned())
+}
+
+fn candidates() -> Vec<Candidate> {
+    let ip = resolve_configured_target(2, false)
+        .unwrap_or_else(|| resolve_fallback_target(2, false, false));
+    let host = ws_domains(2, false).into_iter().next().unwrap_or_default();
+    let cf = cf_domain().unwrap_or_default();
+    let make_direct = |id, name, secure, dpi_split, sni| Candidate {
+        id, name, host: host.clone(), dial_ip: ip.clone(),
+        secure, dpi_split, sni, cf: false
+    };
+    vec![
+        make_direct("direct_wss_443", "Direct WSS 443", true, false, None),
+        make_direct("direct_wss_split", "Direct WSS TLS split", true, true, None),
+        make_direct("direct_ws_80", "Direct WS 80", false, true, None),
+        make_direct("fronting_443", "SNI fronting 443", true, false, Some(FRONTING_SNI)),
+        Candidate {
+            id: "cf_tls_split", name: "Cloudflare TLS 443",
+            host: cf.clone(), dial_ip: cf.clone(), secure: true,
+            dpi_split: true, sni: None, cf: true
+        },
+        Candidate {
+            id: "cf_plain_80", name: "Cloudflare HTTP 80",
+            host: cf.clone(), dial_ip: cf, secure: false,
+            dpi_split: true, sni: None, cf: true
+        },
+    ]
+}
+
+async fn dial_once(c: &Candidate, ip: &str) -> Result<RawWebSocket, WsError> {
+    match tokio::time::timeout(
+        DIAL_TIMEOUT,
+        ws_connect_explicit(
+            ip, &c.host, WS_PATH, DIAL_TIMEOUT, c.sni,
+            c.secure, c.dpi_split
+        )
+    ).await {
+        Ok(result) => result,
+        Err(_) => Err(WsError::Timeout),
+    }
+}
+
+async fn probe(c: Candidate) -> StrategyResult {
+    let began = Instant::now();
+    if c.host.is_empty() || c.dial_ip.is_empty() {
+        return StrategyResult {
+            id: c.id, name: c.name, ok: false, handshake: false,
+            latency_ms: 0, status: "unconfigured",
+            detail: "No destination available".into(),
+        };
+    }
+    let socket = match dial_once(&c, &c.dial_ip).await {
+        Ok(ws) => Ok(ws),
+        Err(first_err) if c.cf && first_err.handshake().is_none() => {
+            // When system DNS is filtered, retry through DoH. No global
+            // resolver or transport configuration is modified by this test.
+            match crate::cfproxy::resolve_doh(&c.host).await {
+                Some(ip) if ip != c.dial_ip =>
+                    dial_once(&c, &ip).await,
+                _ => Err(first_err),
+            }
+        },
+        Err(err) => Err(err),
+    };
+    match socket {
+        Err(err) => StrategyResult {
+            id: c.id, name: c.name, ok: false, handshake: false,
+            latency_ms: began.elapsed().as_millis() as u64,
+            status: "failed", detail: err.compact(),
+        },
+        Ok(ws) => {
+            let pong = ws.probe_ping_pong(PONG_TIMEOUT).await;
+            let latency_ms = began.elapsed().as_millis() as u64;
+            ws.close().await;
+            match pong {
+                Ok(true) => StrategyResult {
+                    id: c.id, name: c.name, ok: true, handshake: true,
+                    latency_ms, status: "pong",
+                    detail: "WebSocket ping/pong verified; MTProto not tested".into(),
+                },
+                Ok(false) => StrategyResult {
+                    id: c.id, name: c.name, ok: false, handshake: true,
+                    latency_ms, status: "handshake_only",
+                    detail: "Connected, but no WebSocket PONG received".into(),
+                },
+                Err(err) => StrategyResult {
+                    id: c.id, name: c.name, ok: false, handshake: true,
+                    latency_ms, status: "handshake_only",
+                    detail: err.compact(),
+                },
+            }
+        }
+    }
+}
+
+fn best_id(results: &[StrategyResult]) -> String {
+    results.iter().filter(|r| r.ok)
+        .min_by_key(|r| r.latency_ms)
+        .map(|r| r.id.to_string())
+        .unwrap_or_default()
+}
+
+pub async fn benchmark() -> String {
+    let lanes = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, c) in candidates().into_iter().enumerate() {
+        let lanes = lanes.clone();
+        tasks.spawn(async move {
+            let _slot = lanes.acquire_owned().await.expect("benchmark semaphore");
+            (index, probe(c).await)
+        });
+    }
+    let mut complete = Vec::new();
+    while let Some(join) = tasks.join_next().await {
+        if let Ok(result) = join { complete.push(result); }
+    }
+    complete.sort_by_key(|(index, _)| *index);
+    let mut results: Vec<StrategyResult> =
+        complete.into_iter().map(|(_, result)| result).collect();
+    let recommended_id = best_id(&results);
+    // Keep successful routes at the top without claiming media is verified.
+    results.sort_by(|a, b| b.ok.cmp(&a.ok)
+        .then_with(|| a.latency_ms.cmp(&b.latency_ms)));
+    linfo!("ARCH STRATEGY event=benchmark_complete pong_ok={} total={} recommended={}",
+        results.iter().filter(|r| r.ok).count(), results.len(),
+        if recommended_id.is_empty() { "none" } else { &recommended_id });
+    serde_json::to_string(&BenchmarkReport {
+        schema: "tgwsproxy.strategy_benchmark.v1",
+        scope: "websocket_ping_pong_only",
+        recommended_id,
+        applied_id: ACTIVE_STRATEGY_ID.read().clone(),
+        full_media_download_verified: false,
+        automatically_applied: false,
+        results,
+    }).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Profile {
+    direct_mode: i32,
+    cf_enabled: bool,
+    cf_secure: bool,
+    cf_split: bool,
+    force_cf: bool,
+    direct_only: bool,
+}
+
+fn profile(id: &str) -> Option<Profile> {
+    let direct = |direct_mode| Profile {
+        direct_mode, cf_enabled: false, cf_secure: true,
+        cf_split: false, force_cf: false, direct_only: true
+    };
+    let cf = |cf_secure| Profile {
+        direct_mode: 0, cf_enabled: true, cf_secure,
+        cf_split: true, force_cf: true, direct_only: false
+    };
+    match id {
+        "direct_wss_443" => Some(direct(0)),
+        "direct_wss_split" => Some(direct(1)),
+        "direct_ws_80" => Some(direct(2)),
+        "fronting_443" => Some(direct(3)),
+        "cf_tls_split" => Some(cf(true)),
+        "cf_plain_80" => Some(cf(false)),
+        _ => None,
+    }
+}
+
+/// Apply only a valid, user-selected profile. Never auto-apply a benchmark
+/// winner or a failed fallback. This only influences future connections.
+pub fn apply_strategy(id: &str) -> bool {
+    let Some(p) = profile(id) else { return false; };
+    if p.cf_enabled && cf_domain().is_none() {
+        lwarn!("ARCH STRATEGY event=apply_rejected reason=cf_not_configured");
+        return false;
+    }
+    DIRECT_STRATEGY_MODE.store(p.direct_mode, Ordering::Relaxed);
+    CFPROXY_ENABLED.store(p.cf_enabled, Ordering::Relaxed);
+    DISABLE_SECURE.store(!p.cf_secure, Ordering::Relaxed);
+    CF_DPI_SPLIT.store(p.cf_split, Ordering::Relaxed);
+    CF_AUTO_MODE.store(false, Ordering::Relaxed);
+    FORCE_CF_REGULAR.store(p.force_cf, Ordering::Relaxed);
+    MANUAL_DIRECT_SELECTED.store(p.direct_only, Ordering::Relaxed);
+    *ACTIVE_STRATEGY_ID.write() = id.to_string();
+
+    WS_BLACKLIST.write().clear();
+    IP_FAIL_UNTIL.write().clear();
+    DC_FAIL_UNTIL.write().clear();
+    crate::cfproxy::clear_cfproxy_429_cooldowns();
+    crate::cf_routes::reset();
+    linfo!("ARCH STRATEGY event=manual_apply id={} direct_mode={} force_cf={}",
+        id, p.direct_mode, p.force_cf);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn benchmark_lists_exactly_six_distinct_real_modes() {
+        let modes = candidates();
+        assert_eq!(modes.len(), 6);
+        let ids: std::collections::HashSet<&str> =
+            modes.iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), 6);
+        assert!(modes.iter().any(|c| c.id == "direct_ws_80" && !c.secure));
+        assert!(modes.iter().any(|c| c.id == "direct_wss_split" && c.dpi_split));
+        assert!(modes.iter().any(|c| c.id == "cf_tls_split" && c.cf));
+    }
+
+    #[test]
+    fn no_response_does_not_invent_a_winner() {
+        let results = vec![StrategyResult {
+            id: "direct_wss_443", name: "Direct",
+            ok: false, handshake: true, latency_ms: 12,
+            status: "handshake_only", detail: "".into()
+        }];
+        assert!(best_id(&results).is_empty());
+    }
+
+    #[test]
+    fn profile_selection_is_explicit_and_unknown_ids_rejected() {
+        assert_eq!(profile("direct_ws_80").unwrap().direct_mode, 2);
+        assert!(profile("cf_tls_split").unwrap().force_cf);
+        assert!(!profile("direct_wss_split").unwrap().cf_enabled);
+        assert!(profile("nonsense").is_none());
+    }
+}
