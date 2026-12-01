@@ -1086,6 +1086,73 @@ pub(crate) async fn connect_tcp_ipv4_preferred(host: &str, port: u16) -> std::io
     TcpStream::connect(addrs.as_slice()).await
 }
 
+/// RFC 1928 CONNECT and optional RFC 1929 authentication over a single TCP
+/// socket. The caller bounds the entire connect/handshake and owns routing.
+pub(crate) async fn connect_upstream_socks5(
+    cfg: &UpstreamSocks5, target: &str, port: u16,
+) -> std::io::Result<TcpStream> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid SOCKS5 response");
+    let mut stream = TcpStream::connect((cfg.host.as_str(), cfg.port)).await?;
+    stream.set_nodelay(true)?;
+    let method = if cfg.auth.is_some() { 2u8 } else { 0u8 };
+    stream.write_all(&[5, 1, method]).await?;
+    let mut selected = [0u8; 2];
+    stream.read_exact(&mut selected).await?;
+    if selected != [5, method] {
+        return Err(Error::new(ErrorKind::PermissionDenied, "SOCKS5 authentication method refused"));
+    }
+    if let Some((user, pass)) = cfg.auth.as_ref() {
+        let mut auth = Vec::with_capacity(user.len() + pass.len() + 3);
+        auth.extend_from_slice(&[1, user.len() as u8]);
+        auth.extend_from_slice(user.as_bytes());
+        auth.push(pass.len() as u8);
+        auth.extend_from_slice(pass.as_bytes());
+        let sent = stream.write_all(&auth).await;
+        auth.fill(0);
+        sent?;
+        let mut response = [0u8; 2];
+        stream.read_exact(&mut response).await?;
+        if response != [1, 0] {
+            return Err(Error::new(ErrorKind::PermissionDenied, "SOCKS5 authentication failed"));
+        }
+    }
+
+    let mut request = vec![5, 1, 0];
+    match target.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => { request.push(1); request.extend_from_slice(&ip.octets()); }
+        Ok(IpAddr::V6(ip)) => { request.push(4); request.extend_from_slice(&ip.octets()); }
+        Err(_) => {
+            if target.is_empty() || target.len() > 255 || !target.is_ascii() {
+                return Err(Error::new(ErrorKind::InvalidInput, "invalid SOCKS5 destination"));
+            }
+            request.extend_from_slice(&[3, target.len() as u8]);
+            request.extend_from_slice(target.as_bytes());
+        }
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await?;
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await?;
+    if head[0] != 5 || head[2] != 0 { return Err(invalid()); }
+    if head[1] != 0 {
+        return Err(Error::new(ErrorKind::ConnectionRefused, format!("SOCKS5 CONNECT reply {}", head[1])));
+    }
+    let bound_len = match head[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let len = stream.read_u8().await? as usize;
+            if len == 0 { return Err(invalid()); }
+            len
+        }
+        _ => return Err(invalid()),
+    };
+    let mut bound = vec![0u8; bound_len + 2];
+    stream.read_exact(&mut bound).await?;
+    Ok(stream)
+}
+
 async fn ws_connect_inner(
     dial_addr: &str,
     domain: &str,
