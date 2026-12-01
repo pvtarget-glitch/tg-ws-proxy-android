@@ -14,6 +14,12 @@ static CFPROXY_SEM: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(CFPROXY_GLOBAL
 // Domain decoding
 // ---------------------------------------------------------------------------
 
+/// Probe the exact configured Worker hostname, never a public relay's
+/// kws-prefixed hostname when the user has configured a Worker.
+pub fn personal_worker_probe_host() -> Option<String> {
+    CF_WORKER_DOMAINS.read().first().cloned()
+}
+
 pub fn decode_cf_domain(s: &str) -> String {
     if !s.ends_with(".com") {
         return s.to_string();

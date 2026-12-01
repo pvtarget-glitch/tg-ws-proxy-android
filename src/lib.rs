@@ -98,7 +98,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.6.1");
+    linfo!("Rust diagnostics build: 1.2.6.2");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -113,7 +113,7 @@ pub unsafe extern "C" fn StartProxy(
     media_cf::MEDIA_CF_GATE.reset();
     linfo!("ARCH MEDIA_CF event=start enabled={} personal_worker={} public_media_flag={} max_global={} cooldown_start_secs={}",
         media_cf_enabled(), personal_worker_configured(), CF_MEDIA.load(Ordering::Relaxed),
-        media_cf::MEDIA_CF_CONCURRENT_GLOBAL, media_cf::MEDIA_CF_COOLDOWN_START_SECS);
+        media_cf::media_concurrency_limit(personal_worker_configured()), media_cf::MEDIA_CF_COOLDOWN_START_SECS);
 
     if secret_str.len() == 32 {
         if hex::decode(&secret_str).is_ok() {

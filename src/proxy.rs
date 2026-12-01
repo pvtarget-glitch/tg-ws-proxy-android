@@ -1668,16 +1668,16 @@ where
     // CF/Worker relay. A saturated queue is not an upstream failure.
     let mut media_cf_permit = if media_cf_requested {
         let queued_at = std::time::Instant::now();
-        if MEDIA_CF_GATE.available_permits() == 0 {
+        if MEDIA_CF_GATE.available_permits(worker_only) == 0 {
             linfo!("ARCH MEDIA_CF event=queued dc={} max_global={}", dc,
-                crate::media_cf::MEDIA_CF_CONCURRENT_GLOBAL);
+                crate::media_cf::media_concurrency_limit(worker_only));
         }
-        let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, &cancel_token).await else {
+        let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, worker_only, &cancel_token).await else {
             return false;
         };
         STATS.cf_media_started.fetch_add(1, Ordering::Relaxed);
         linfo!("ARCH MEDIA_CF event=trial_start dc={} max_global={} queued_ms={}", dc,
-            crate::media_cf::MEDIA_CF_CONCURRENT_GLOBAL, queued_at.elapsed().as_millis());
+            crate::media_cf::media_concurrency_limit(worker_only), queued_at.elapsed().as_millis());
         Some(permit)
     } else { None };
     if is_media {
@@ -2154,9 +2154,9 @@ async fn serve_core<R, W>(
     let now = now_monotonic();
     let ws_path = ws_path_for(is_test_dc);
 
-    // Personal Worker configuration is authoritative for production media,
-    // before SOCKS5, the automatic/direct profile and all direct pools.
-    if is_media && !is_test_dc && personal_worker_configured() {
+    // A configured personal Worker takes precedence for production chats
+    // and media; its transport policy always attempts TLS first.
+    if !is_test_dc && personal_worker_configured() {
         let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
         do_fallback(
             pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,

@@ -24,6 +24,7 @@ struct Candidate {
     dpi_split: bool,
     sni: Option<&'static str>,
     cf: bool,
+    path: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -62,10 +63,12 @@ fn candidates() -> Vec<Candidate> {
     let ip = resolve_configured_target(2, false)
         .unwrap_or_else(|| resolve_fallback_target(2, false, false));
     let host = ws_domains(2, false).into_iter().next().unwrap_or_default();
-    let cf = cf_domain().map(|domain| format!("kws2.{}", domain)).unwrap_or_default();
+    let worker = crate::cfproxy::personal_worker_probe_host();
+    let cf = worker.clone().or_else(|| cf_domain().map(|domain| format!("kws2.{}", domain))).unwrap_or_default();
+    let cf_path = if worker.is_some() { "/kws2" } else { WS_PATH };
     let make_direct = |id, name, secure, dpi_split, sni| Candidate {
         id, name, host: host.clone(), dial_ip: ip.clone(),
-        secure, dpi_split, sni, cf: false
+        secure, dpi_split, sni, cf: false, path: WS_PATH.into()
     };
     vec![
         make_direct("direct_wss_443", "Direct WSS 443", true, false, None),
@@ -77,12 +80,12 @@ fn candidates() -> Vec<Candidate> {
         Candidate {
             id: "cf_tls_split", name: "Cloudflare TLS 443",
             host: cf.clone(), dial_ip: cf.clone(), secure: true,
-            dpi_split: true, sni: None, cf: true
+            dpi_split: true, sni: None, cf: true, path: cf_path.into()
         },
         Candidate {
             id: "cf_plain_80", name: "Cloudflare HTTP 80",
             host: cf.clone(), dial_ip: cf, secure: false,
-            dpi_split: true, sni: None, cf: true
+            dpi_split: true, sni: None, cf: true, path: cf_path.into()
         },
     ]
 }
@@ -94,12 +97,12 @@ async fn dial_once(c: &Candidate, ip: &str) -> Result<RawWebSocket, WsError> {
         _ => 0,
     };
     if builtin != 0 {
-        return ws_connect_builtin_any(ip, &c.host, WS_PATH, DIAL_TIMEOUT, builtin).await;
+        return ws_connect_builtin_any(ip, &c.host, &c.path, DIAL_TIMEOUT, builtin).await;
     }
     match tokio::time::timeout(
         DIAL_TIMEOUT,
         ws_connect_explicit(
-            ip, &c.host, WS_PATH, DIAL_TIMEOUT, c.sni,
+            ip, &c.host, &c.path, DIAL_TIMEOUT, c.sni,
             c.secure, c.dpi_split
         )
     ).await {
@@ -154,9 +157,16 @@ fn builtin_id(id: &str) -> bool {
     matches!(id, "direct_dpi_multisplit" | "direct_dpi_oob")
 }
 
+fn route_priority(id: &str, personal: bool) -> u8 {
+    if personal {
+        match id { "cf_tls_split" => 0, "cf_plain_80" => 1, _ if builtin_id(id) => 2, _ => 3 }
+    } else if builtin_id(id) { 0 } else { 1 }
+}
+
 fn best_id(results: &[StrategyResult]) -> String {
+    let personal = personal_worker_configured();
     results.iter().filter(|r| r.ok)
-        .min_by_key(|r| (!builtin_id(r.id), r.latency_ms))
+        .min_by_key(|r| (route_priority(r.id, personal), r.latency_ms))
         .map(|r| r.id.to_string())
         .unwrap_or_default()
 }
@@ -281,14 +291,15 @@ pub fn mobile_candidate(report: &str) -> Option<String> {
     let json: serde_json::Value = serde_json::from_str(report).ok()?;
     let current = ACTIVE_STRATEGY_ID.read().clone();
     let current = current.strip_prefix("auto:").unwrap_or("direct_wss_443");
-    let cf_enabled = CFPROXY_ENABLED.load(Ordering::Relaxed);
+    let personal = personal_worker_configured();
+    let cf_enabled = personal || CFPROXY_ENABLED.load(Ordering::Relaxed);
     json.get("results")?.as_array()?.iter().filter_map(|row| {
         if row.get("ok")?.as_bool()? != true { return None; }
         let id = row.get("id")?.as_str()?;
         let p = profile(id)?;
         if p.force_cf && !cf_enabled { return None; }
         Some((row.get("latency_ms")?.as_u64()?, id))
-    }).min_by_key(|(latency, id)| (!builtin_id(id), *latency))
+    }).min_by_key(|(latency, id)| (route_priority(id, personal), *latency))
         .and_then(|(_, id)| (id != current).then(|| id.to_owned()))
 }
 
@@ -297,7 +308,7 @@ pub fn apply_mobile_strategy(id: &str) -> bool {
     if !MOBILE_NETWORK.load(Ordering::Relaxed) || !mobile_auto_available() {
         return false;
     }
-    if p.force_cf && (!CFPROXY_ENABLED.load(Ordering::Relaxed) || cf_domain().is_none()) {
+    if p.force_cf && !personal_worker_configured() && (!CFPROXY_ENABLED.load(Ordering::Relaxed) || cf_domain().is_none()) {
         return false;
     }
     let baseline = *MOBILE_BASELINE.lock().get_or_insert_with(|| (

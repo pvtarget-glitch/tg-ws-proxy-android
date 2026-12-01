@@ -3,7 +3,7 @@
 //! No route preferences, cool-downs, or proxy settings are changed.
 use crate::config::{CFPROXY, CFPROXY_ENABLED, DC_OPT, WS_PATH};
 use crate::proxy::{resolve_configured_target, resolve_fallback_target, worker_ws_path, ws_domains};
-use crate::ws::{ws_connect_builtin_any, ws_connect_cf, ws_connect_once_full};
+use crate::ws::{ws_connect_builtin_any, ws_connect_explicit, ws_connect_once_full};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ struct Probe {
     secure: bool,
     cloudflare: bool,
     builtin_mode: i32,
+    path: String,
 }
 
 #[derive(Serialize)]
@@ -42,6 +43,7 @@ fn direct_probe(dc: i32, media: bool, id: &'static str) -> Probe {
         secure: true,
         cloudflare: false,
         builtin_mode: 0,
+        path: WS_PATH.into(),
     }
 }
 
@@ -63,11 +65,11 @@ async fn probe_one(p: Probe) -> Outcome {
     }
     let attempt = async {
         if p.builtin_mode != 0 {
-            ws_connect_builtin_any(&p.dial_ip, &p.host, WS_PATH, PROBE_TIMEOUT, p.builtin_mode).await
+            ws_connect_builtin_any(&p.dial_ip, &p.host, &p.path, PROBE_TIMEOUT, p.builtin_mode).await
         } else if p.cloudflare {
-            ws_connect_cf(&p.dial_ip, &p.host, WS_PATH, PROBE_TIMEOUT, p.secure).await
+            ws_connect_explicit(&p.dial_ip, &p.host, &p.path, PROBE_TIMEOUT, None, p.secure, true).await
         } else {
-            ws_connect_once_full(&p.dial_ip, &p.host, WS_PATH, PROBE_TIMEOUT, None, true).await
+            ws_connect_once_full(&p.dial_ip, &p.host, &p.path, PROBE_TIMEOUT, None, true).await
         }
     };
     let budget = if p.builtin_mode != 0 { PROBE_TIMEOUT * 2 } else { PROBE_TIMEOUT };
@@ -146,10 +148,14 @@ pub async fn run_route_diagnostics() -> String {
         p.builtin_mode = mode;
         probes.push(p);
     }
-    if let Some(domain) = choose_cf_domain() {
-        for (id, secure) in [("cf_ws_80", false), ("cf_wss_443", true)] {
+    let worker = crate::cfproxy::personal_worker_probe_host();
+    let cf = worker.as_ref().map(|d| (d.clone(), "/kws2".to_string()))
+        .or_else(|| choose_cf_domain().map(|d| (format!("kws2.{}", d), WS_PATH.into())));
+    if let Some((host, path)) = cf {
+        for (id, secure) in [("cf_tls_split", true), ("cf_plain_80", false)] {
             probes.push(Probe {
-                id, host: format!("kws2.{}", domain), dial_ip: format!("kws2.{}", domain), secure, cloudflare: true, builtin_mode: 0
+                id, host: host.clone(), dial_ip: host.clone(), secure, cloudflare: true,
+                builtin_mode: 0, path: path.clone(),
             });
         }
     }

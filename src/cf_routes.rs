@@ -42,6 +42,10 @@ fn is_media_group(group: &str) -> bool {
     group == GROUP_CF_MEDIA || group == GROUP_WORKER_MEDIA
 }
 
+fn is_worker_group(group: &str) -> bool {
+    group == GROUP_WORKER || group == GROUP_WORKER_MEDIA
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     /// Ключ учёта отказов: базовый домен CF-прокси или домен воркера.
@@ -118,6 +122,7 @@ fn default_secure() -> bool {
 }
 
 pub fn preferred_secure(group: &'static str) -> bool {
+    if is_worker_group(group) && personal_worker_configured() { return true; }
     HEALTH
         .lock()
         .preferred
@@ -261,7 +266,10 @@ async fn race_media(
     let t = network_timing();
     let deadline = tokio::time::Instant::now() + t.budget;
     let primary = preferred_secure(group);
-    let modes = if CF_AUTO_MODE.load(Ordering::Relaxed) {
+    let personal = is_worker_group(group) && personal_worker_configured();
+    let modes = if personal {
+        vec![true, false]
+    } else if CF_AUTO_MODE.load(Ordering::Relaxed) {
         vec![primary, !primary]
     } else { vec![primary] };
     for secure in modes {
@@ -274,8 +282,12 @@ async fn race_media(
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return None; }
+            // Reserve part of the total budget for the fallback port.
+            let attempt_budget = if personal && secure {
+                remaining.min(t.attempt).min(t.budget / 2)
+            } else { remaining.min(t.attempt * 2) };
             let result = tokio::time::timeout(
-                remaining.min(t.attempt * 2),
+                attempt_budget,
                 attempt(target.host.clone(), path.to_owned(), secure, t.attempt),
             ).await.unwrap_or(Err(WsError::Timeout));
             match result {
@@ -307,7 +319,9 @@ pub async fn race(
     what: &str,
     quiet: bool,
 ) -> Option<(RawWebSocket, Target, bool)> {
-    if is_media_group(group) {
+    if is_media_group(group) || (is_worker_group(group) && personal_worker_configured()) {
+        // For a personal Worker, exhaust available TLS attempts before 80.
+        // Never race plaintext against a still-pending TLS attempt.
         return race_media(targets, path, group, label).await;
     }
     let t = network_timing();
@@ -511,7 +525,9 @@ pub async fn connect(
     what: &str,
     quiet: bool,
 ) -> Option<(RawWebSocket, Target, bool)> {
-    if is_media_group(group) {
+    if is_media_group(group) || (is_worker_group(group) && personal_worker_configured()) {
+        // For a personal Worker, exhaust available TLS attempts before 80.
+        // Never race plaintext against a still-pending TLS attempt.
         return race_media(targets, path, group, label).await;
     }
     enum Role {

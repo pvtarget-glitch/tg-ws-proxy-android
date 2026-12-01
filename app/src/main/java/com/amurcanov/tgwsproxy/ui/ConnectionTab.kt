@@ -69,8 +69,6 @@ fun ConnectionTab(settingsStore: SettingsStore) {
     val savedSecretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
 
     val scope = rememberCoroutineScope()
-    var probingRoutes by remember { mutableStateOf(false) }
-    var routeProbeReport by remember { mutableStateOf<String?>(null) }
     var runningBenchmark by remember { mutableStateOf(false) }
     var applyingStrategy by remember { mutableStateOf(false) }
     var strategyReport by remember { mutableStateOf<String?>(null) }
@@ -169,22 +167,6 @@ fun ConnectionTab(settingsStore: SettingsStore) {
 
     if (showWorkerWizard) {
         CfWorkerWizardDialog(settingsStore, personalWorker) { showWorkerWizard = false }
-    }
-
-    if (routeProbeReport != null) {
-        AlertDialog(
-            onDismissRequest = { routeProbeReport = null },
-            title = { Text("Проверка маршрутов") },
-            text = {
-                Text(
-                    routeProbeReport.orEmpty(),
-                    modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { routeProbeReport = null }) { Text("Закрыть") }
-            }
-        )
     }
 
     if (strategyReport != null) {
@@ -412,52 +394,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                         }
 
                         OutlinedButton(
-                            enabled = isRunning && !probingRoutes,
-                            onClick = {
-                                if (probingRoutes) return@OutlinedButton
-                                probingRoutes = true
-                                scope.launch {
-                                    routeProbeReport = try {
-                                        val raw = withContext(Dispatchers.IO) { NativeProxy.probeRoutesJson() }
-                                        if (raw.isNullOrBlank()) {
-                                            "Не удалось получить результаты нативной диагностики."
-                                        } else {
-                                            val root = JSONObject(raw)
-                                            val rows = root.optJSONArray("results")
-                                            buildString {
-                                                appendLine("Проверяется только WebSocket-рукопожатие.")
-                                                appendLine("Загрузка медиа этим тестом не подтверждается.")
-                                                appendLine()
-                                                if (rows == null || rows.length() == 0) {
-                                                    appendLine("Нет доступных маршрутов для проверки.")
-                                                } else {
-                                                    for (index in 0 until rows.length()) {
-                                                        val row = rows.optJSONObject(index) ?: continue
-                                                        val name = row.optString("id", "route")
-                                                        val success = row.optBoolean("ok", false)
-                                                        val ms = row.optLong("elapsed_ms", 0)
-                                                        appendLine("${if (success) "✓" else "✕"} $name — ${ms} мс")
-                                                        if (!success) {
-                                                            appendLine("  ${row.optString("detail", "unknown")}")
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } catch (e: Exception) {
-                                        "Ошибка диагностики: ${e.javaClass.simpleName}"
-                                    } finally {
-                                        probingRoutes = false
-                                    }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(if (probingRoutes) "Проверка маршрутов…" else "Проверить маршруты (Wi-Fi / LTE)")
-                        }
-
-                        OutlinedButton(
-                            enabled = isRunning && !runningBenchmark && !probingRoutes,
+                            enabled = isRunning && !runningBenchmark,
                             onClick = {
                                 if (runningBenchmark) return@OutlinedButton
                                 runningBenchmark = true

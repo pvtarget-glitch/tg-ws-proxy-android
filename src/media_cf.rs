@@ -10,6 +10,11 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 pub const MEDIA_CF_CONCURRENT_GLOBAL: usize = 2;
+pub const PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL: usize = 6;
+
+pub fn media_concurrency_limit(personal_worker: bool) -> usize {
+    if personal_worker { PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL } else { MEDIA_CF_CONCURRENT_GLOBAL }
+}
 pub const MEDIA_CF_COOLDOWN_START_SECS: f64 = 30.0;
 pub const MEDIA_CF_COOLDOWN_MAX_SECS: f64 = 120.0;
 
@@ -33,6 +38,7 @@ pub struct MediaCfGate {
     slots: Mutex<HashMap<i32, Slot>>,
     generation: AtomicU64,
     lanes: Semaphore,
+    public_lanes: Semaphore,
 }
 
 impl Default for MediaCfGate {
@@ -40,7 +46,8 @@ impl Default for MediaCfGate {
         Self {
             slots: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
-            lanes: Semaphore::new(MEDIA_CF_CONCURRENT_GLOBAL),
+            lanes: Semaphore::new(PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL),
+            public_lanes: Semaphore::new(MEDIA_CF_CONCURRENT_GLOBAL),
         }
     }
 }
@@ -72,32 +79,51 @@ pub fn cooldown_seconds(failures: u32) -> f64 {
 }
 
 impl MediaCfGate {
-    fn permit<'a>(&'a self, dc: i32, lane: SemaphorePermit<'a>) -> MediaCfPermit<'a> {
+    fn permit<'a>(&'a self, dc: i32, lane: SemaphorePermit<'a>, public_lane: Option<SemaphorePermit<'a>>) -> MediaCfPermit<'a> {
         let _slots = self.slots.lock();
         MediaCfPermit {
             gate: self, dc,
             generation: self.generation.load(Ordering::SeqCst),
             _lane: lane,
+            _public_lane: public_lane,
         }
     }
 
     /// FIFO admission, shared across every DC and both CF transports.
     /// No relay starts before a slot is held; cancellation releases waiters.
-    pub async fn acquire_queued<'a>(&'a self, dc: i32, cancel: &CancellationToken) -> Option<MediaCfPermit<'a>> {
+    pub async fn acquire_queued<'a>(&'a self, dc: i32, personal_worker: bool, cancel: &CancellationToken) -> Option<MediaCfPermit<'a>> {
+        let public_lane = if personal_worker { None } else {
+            Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                result = self.public_lanes.acquire() => result.ok()?,
+            })
+        };
         let lane = tokio::select! {
             biased;
             _ = cancel.cancelled() => return None,
             result = self.lanes.acquire() => result.ok()?,
         };
-        Some(self.permit(dc, lane))
+        Some(self.permit(dc, lane, public_lane))
     }
 
-    pub fn available_permits(&self) -> usize { self.lanes.available_permits() }
+    pub fn available_permits(&self, personal_worker: bool) -> usize {
+        let total = self.lanes.available_permits();
+        if personal_worker { total } else { total.min(self.public_lanes.available_permits()) }
+    }
 
     #[cfg(test)]
     pub fn acquire(&self, dc: i32, _now: f64) -> Result<MediaCfPermit<'_>, (GateReject, u64)> {
+        self.try_acquire(dc, false)
+    }
+
+    #[cfg(test)]
+    fn try_acquire(&self, dc: i32, personal_worker: bool) -> Result<MediaCfPermit<'_>, (GateReject, u64)> {
+        let public_lane = if personal_worker { None } else {
+            Some(self.public_lanes.try_acquire().map_err(|_| (GateReject::Saturated, 0))?)
+        };
         let lane = self.lanes.try_acquire().map_err(|_| (GateReject::Saturated, 0))?;
-        Ok(self.permit(dc, lane))
+        Ok(self.permit(dc, lane, public_lane))
     }
 
     pub fn route_available(&self, dc: i32, route: &str, now: f64) -> bool {
@@ -125,6 +151,7 @@ pub struct MediaCfPermit<'a> {
     dc: i32,
     generation: u64,
     _lane: SemaphorePermit<'a>,
+    _public_lane: Option<SemaphorePermit<'a>>,
 }
 
 impl MediaCfPermit<'_> {
@@ -198,6 +225,24 @@ mod tests {
         drop(a);
         let _third = gate.acquire(2, 11.0).unwrap();
         drop(b);
+    }
+
+    #[test]
+    fn personal_worker_has_six_shared_lanes_without_expanding_public_limit() {
+        let gate = MediaCfGate::default();
+        let mut active = Vec::new();
+        active.push(gate.try_acquire(2, false).unwrap());
+        active.push(gate.try_acquire(4, false).unwrap());
+        assert!(gate.try_acquire(1, false).is_err());
+        for dc in [1, 2, 4, 5] {
+            active.push(gate.try_acquire(dc, true).unwrap());
+        }
+        assert_eq!(gate.available_permits(true), 0);
+        assert!(gate.try_acquire(2, true).is_err());
+        gate.reset();
+        assert!(gate.try_acquire(2, true).is_err());
+        active.pop();
+        assert!(gate.try_acquire(2, true).is_ok());
     }
 
     #[test]
