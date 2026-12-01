@@ -420,6 +420,31 @@ impl RawWebSocket {
         self.write_frame(&frame, WS_CONTROL_TIMEOUT).await
     }
 
+    /// Probe-only PING/PONG check on a brand new socket. Unlike send_ping(),
+    /// this verifies a reply frame came back. A PONG still does not verify
+    /// MTProto authentication or media transfer through the upstream.
+    pub async fn probe_ping_pong(&self, timeout: Duration) -> Result<bool, WsError> {
+        self.send_ping().await?;
+        let read_loop = async {
+            loop {
+                let (opcode, payload, _fin) = self.read_frame().await?;
+                match opcode {
+                    OP_PONG => return Ok(true),
+                    OP_CLOSE => return Ok(false),
+                    OP_PING => {
+                        let pong = build_frame(OP_PONG, &payload, true);
+                        self.write_frame(&pong, WS_CONTROL_TIMEOUT).await?;
+                    },
+                    _ => {}
+                }
+            }
+        };
+        match tokio::time::timeout(timeout, read_loop).await {
+            Ok(result) => result,
+            Err(_) => Ok(false),
+        }
+    }
+
     async fn write_frame(&self, frame: &[u8], timeout: Duration) -> Result<(), WsError> {
         let mut writer = self.writer.lock().await;
         let res = if timeout > Duration::ZERO {
