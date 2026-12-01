@@ -73,6 +73,19 @@ impl Timing {
 
 pub static TIMING: Lazy<RwLock<Timing>> = Lazy::new(|| RwLock::new(Timing::DEFAULT));
 
+fn network_timing() -> Timing {
+    let mut t = *TIMING.read();
+    if MOBILE_NETWORK.load(Ordering::Relaxed) {
+        t.attempt = t.attempt.min(MOBILE_DIAL_TIMEOUT);
+        t.budget = t.budget.min(Duration::from_secs(6));
+        t.second_mode_delay = t.second_mode_delay.min(Duration::from_millis(300));
+        t.stagger = t.stagger.min(Duration::from_millis(300));
+        t.max_parallel = t.max_parallel.min(2);
+        t.sticky_grace = t.sticky_grace.min(Duration::from_millis(500));
+    }
+    t
+}
+
 #[derive(Default)]
 struct Health {
     // (key, secure) -> (число отказов подряд, до какого момента не пробовать)
@@ -243,7 +256,7 @@ pub async fn race(
     what: &str,
     quiet: bool,
 ) -> Option<(RawWebSocket, Target, bool)> {
-    let t = *TIMING.read();
+    let t = network_timing();
     let primary = preferred_secure(group);
     let auto = CF_AUTO_MODE.load(Ordering::Relaxed);
 
@@ -469,7 +482,7 @@ pub async fn connect(
             res
         }
         Role::Follower(mut rx) => {
-            let t = *TIMING.read();
+            let t = network_timing();
             let waited = tokio::time::timeout(t.budget + t.attempt, async {
                 loop {
                     if let Some(r) = rx.borrow().clone() {

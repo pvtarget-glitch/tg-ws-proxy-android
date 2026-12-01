@@ -20,7 +20,7 @@ use proxy::{parse_cidr_pool, run_proxy, ProxyPools};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
@@ -35,6 +35,13 @@ struct ProxyState {
 }
 
 static STATE: OnceCell<Mutex<Option<ProxyState>>> = OnceCell::new();
+static NETWORK_EPOCH: AtomicU64 = AtomicU64::new(0);
+static MOBILE_PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct MobileProbeGuard;
+impl Drop for MobileProbeGuard {
+    fn drop(&mut self) { MOBILE_PROBE_RUNNING.store(false, Ordering::Release); }
+}
 
 fn state_cell() -> &'static Mutex<Option<ProxyState>> {
     STATE.get_or_init(|| Mutex::new(None))
@@ -87,7 +94,9 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.5.5-autostrategy");
+    linfo!("Rust diagnostics build: 1.2.5.5-mobile-rc1");
+    NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
+    strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
     FORCE_CF_REGULAR.store(false, Ordering::Relaxed);
     MANUAL_DIRECT_SELECTED.store(false, Ordering::Relaxed);
@@ -176,6 +185,7 @@ pub extern "C" fn StopProxy() -> c_int {
 
     // graceful shutdown — НЕ дропаем рантайм
     linfo!("StopProxy: cancelling all tasks");
+    NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     state.cancel_tasks.cancel();
 
     let rt = runtime();
@@ -197,6 +207,7 @@ pub extern "C" fn StopProxy() -> c_int {
     cfproxy::clear_cfproxy_429_cooldowns();
     media_cf::MEDIA_CF_GATE.reset();
     CF_MEDIA.store(false, Ordering::Relaxed);
+    strategy_benchmark::reset_mobile_auto();
     proxy::set_ws_pool_fronting_first(true);
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
     FORCE_CF_REGULAR.store(false, Ordering::Relaxed);
@@ -212,6 +223,7 @@ pub extern "C" fn StopProxy() -> c_int {
 /// network changes. Existing active relays continue; they are not terminated.
 #[unsafe(no_mangle)]
 pub extern "C" fn NetworkChanged() -> c_int {
+    NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     let (pools, cancel) = {
         let guard = state_cell().lock();
         match guard.as_ref() {
@@ -259,12 +271,58 @@ pub extern "C" fn AutoDetectStrategy() -> *mut c_char {
 /// ID and -1 if proxy is stopped. Existing active sessions are preserved.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ApplyStrategy(c_id: *const c_char) -> c_int {
-    if state_cell().lock().is_none() { return -1; }
+    let guard = state_cell().lock();
+    if guard.is_none() { return -1; }
     let id = cstr_to_string(c_id);
+    NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     if !strategy_benchmark::apply_strategy(&id) { return 0; }
+    drop(guard);
     // Drain idle sockets and clear network-scoped failures for the new mode.
     let _ = NetworkChanged();
     1
+}
+
+
+#[unsafe(no_mangle)]
+pub extern "C" fn SetMobileNetwork(v: c_int) {
+    let _guard = state_cell().lock();
+    NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
+    MOBILE_NETWORK.store(v != 0, Ordering::SeqCst);
+    strategy_benchmark::reset_mobile_auto();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AutoSelectMobileStrategy() -> *mut c_char {
+    fn status(s: &str) -> *mut c_char { CString::new(s).unwrap_or_default().into_raw() }
+    if !MOBILE_NETWORK.load(Ordering::SeqCst) { return status("not_mobile"); }
+    if !strategy_benchmark::mobile_auto_available() { return status("manual_profile"); }
+    if MOBILE_PROBE_RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return status("busy");
+    }
+    let _probe_guard = MobileProbeGuard;
+    let (cancel, epoch) = {
+        let state = state_cell().lock();
+        let Some(state) = state.as_ref() else { return status("not_running"); };
+        (state.cancel_tasks.clone(), NETWORK_EPOCH.load(Ordering::SeqCst))
+    };
+    let report = runtime().block_on(async {
+        tokio::select! {
+            _ = cancel.cancelled() => None,
+            result = tokio::time::timeout(std::time::Duration::from_secs(18), strategy_benchmark::benchmark()) => result.ok(),
+        }
+    });
+    let Some(report) = report else { return status("probe_canceled"); };
+    let state = state_cell().lock();
+    if state.is_none() || cancel.is_cancelled() || NETWORK_EPOCH.load(Ordering::SeqCst) != epoch
+        || !MOBILE_NETWORK.load(Ordering::SeqCst) {
+        return status("stale_network");
+    }
+    if !strategy_benchmark::mobile_auto_available() { return status("manual_profile"); }
+    let Some(id) = strategy_benchmark::mobile_candidate(&report) else { return status("no_candidate"); };
+    if !strategy_benchmark::apply_mobile_strategy(&id) { return status("no_candidate"); }
+    drop(state);
+    let _ = NetworkChanged();
+    status(&format!("selected:{}", id))
 }
 
 /// Backward-compatible name for the existing idle-pool reset and refresh.

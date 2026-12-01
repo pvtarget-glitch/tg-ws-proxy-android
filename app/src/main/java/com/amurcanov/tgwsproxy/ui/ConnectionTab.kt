@@ -54,6 +54,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
     val context = LocalContext.current
     val isRunning by ProxyService.isRunning.collectAsStateWithLifecycle()
     val isVerifiedRunning by ProxyService.isVerifiedRunning.collectAsStateWithLifecycle()
+    val mobileStrategyStatus by ProxyService.mobileStrategyStatus.collectAsStateWithLifecycle()
 
     val isReady by settingsStore.isReady.collectAsStateWithLifecycle(initialValue = false)
 
@@ -245,6 +246,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                                             applyingStrategy = false
                                             if (applied) {
                                                 appliedStrategyId = id
+                                                ProxyService.markManualStrategy(id)
                                                 Toast.makeText(context,
                                                     "Стратегия применена: $title", Toast.LENGTH_SHORT).show()
                                             } else {
@@ -475,6 +477,18 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                                  else "Автоподбор стратегии (6 маршрутов)")
                         }
 
+                        if (isRunning && mobileStrategyStatus.isNotBlank()) {
+                            val mobileLabel = when {
+                                mobileStrategyStatus == "monitoring" -> "LTE: наблюдение за ошибками и загрузкой"
+                                mobileStrategyStatus == "probing" -> "LTE: проверяем альтернативные маршруты"
+                                mobileStrategyStatus.startsWith("selected:") -> "LTE: выбран ${mobileStrategyStatus.substringAfter(':')} (PONG)"
+                                mobileStrategyStatus.startsWith("manual:") -> "Ручной режим: ${mobileStrategyStatus.substringAfter(':')}"
+                                mobileStrategyStatus == "manual_profile" -> "Ручная стратегия активна"
+                                mobileStrategyStatus == "no_candidate" -> "LTE: альтернативный маршрут не подтверждён"
+                                else -> "LTE: ${mobileStrategyStatus}"
+                            }
+                            Text(mobileLabel, style = MaterialTheme.typography.bodySmall)
+                        }
                         ProxyStatusPanel(
                             cfEnabled = savedCfEnabled,
                             poolSize = savedPoolSize,

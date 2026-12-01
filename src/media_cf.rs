@@ -63,7 +63,8 @@ impl MediaCfGate {
         if now < slot.cooldown_until {
             return Err((GateReject::Cooldown, ((slot.cooldown_until - now) * 1000.0) as u64));
         }
-        if slot.active >= MEDIA_CF_CONCURRENT_PER_DC {
+        let limit = if crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) { 1 } else { MEDIA_CF_CONCURRENT_PER_DC };
+        if slot.active >= limit {
             return Err((GateReject::Saturated, 0));
         }
         slot.active += 1;
@@ -76,8 +77,9 @@ impl MediaCfGate {
     }
 
     pub fn reset(&self) {
+        let mut slots = self.slots.lock();
         self.generation.fetch_add(1, Ordering::SeqCst);
-        self.slots.lock().clear();
+        slots.clear();
     }
 }
 
@@ -93,10 +95,10 @@ impl MediaCfPermit<'_> {
     pub fn finish(&mut self, now: f64, failed: bool) -> f64 {
         if self.completed { return 0.0; }
         self.completed = true;
+        let mut slots = self.gate.slots.lock();
         if self.generation != self.gate.generation.load(Ordering::SeqCst) {
             return 0.0;
         }
-        let mut slots = self.gate.slots.lock();
         let state = slots.entry(self.dc).or_default();
         if failed {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
@@ -113,10 +115,10 @@ impl MediaCfPermit<'_> {
 
 impl Drop for MediaCfPermit<'_> {
     fn drop(&mut self) {
+        let mut slots = self.gate.slots.lock();
         if self.generation != self.gate.generation.load(Ordering::SeqCst) {
             return;
         }
-        let mut slots = self.gate.slots.lock();
         if let Some(state) = slots.get_mut(&self.dc) {
             state.active = state.active.saturating_sub(1);
         }

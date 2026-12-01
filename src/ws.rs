@@ -134,6 +134,7 @@ pub struct DpiStream {
     inner: TcpStream,
     split_sni: Option<Vec<u8>>,
     queue: std::collections::VecDeque<(Vec<u8>, usize)>,
+    inter_chunk_delay: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl DpiStream {
@@ -142,24 +143,39 @@ impl DpiStream {
             inner,
             split_sni: split_sni.map(|s| s.as_bytes().to_vec()),
             queue: std::collections::VecDeque::new(),
+            inter_chunk_delay: None,
         }
     }
 
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        while let Some((chunk, off)) = self.queue.front_mut() {
+        loop {
+            if let Some(delay) = self.inter_chunk_delay.as_mut() {
+                if std::future::Future::poll(delay.as_mut(), cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.inter_chunk_delay = None;
+            }
+            let Some((chunk, off)) = self.queue.front_mut() else {
+                return Poll::Ready(Ok(()));
+            };
             while *off < chunk.len() {
                 match Pin::new(&mut self.inner).poll_write(cx, &chunk[*off..]) {
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()))
-                    }
+                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
                     Poll::Ready(Ok(n)) => *off += n,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Pending,
                 }
             }
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
             self.queue.pop_front();
+            if !self.queue.is_empty() {
+                // Separate writes; TCP segmentation itself remains under OS control.
+                self.inter_chunk_delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(5))));
+            }
         }
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -206,8 +222,10 @@ impl AsyncRead for DpiStream {
         let this = self.get_mut();
         // Хвост ClientHello должен уйти раньше, чем мы начнём ждать ответ.
         if !this.queue.is_empty() {
-            if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
-                return Poll::Ready(Err(e));
+            match this.poll_drain(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
             }
         }
         Pin::new(&mut this.inner).poll_read(cx, buf)
@@ -878,10 +896,11 @@ async fn handshake_plain(
             write_half.write_all(&bytes[..cut]).await?;
             write_half.flush().await?;
             tokio::time::sleep(Duration::from_millis(5)).await;
-            write_half.write_all(&bytes[cut..]).await
+            write_half.write_all(&bytes[cut..]).await?;
         } else {
-            write_half.write_all(bytes).await
+            write_half.write_all(bytes).await?;
         }
+        write_half.flush().await
     };
     match tokio::time::timeout(timeout, write).await {
         Ok(Ok(())) => {}
@@ -1016,6 +1035,12 @@ pub async fn ws_connect_explicit(
     secure: bool,
     dpi_split: bool,
 ) -> Result<RawWebSocket, WsError> {
+    if MOBILE_NETWORK.load(Ordering::Relaxed) {
+        let budget = timeout.min(MOBILE_DIAL_TIMEOUT);
+        return tokio::time::timeout(
+            budget, ws_connect_inner(dial_addr, domain, path, budget, sni, secure, dpi_split)
+        ).await.unwrap_or(Err(WsError::Timeout));
+    }
     ws_connect_inner(dial_addr, domain, path, timeout, sni, secure, dpi_split).await
 }
 
@@ -1029,13 +1054,12 @@ pub async fn ws_connect_cf(
     secure: bool,
 ) -> Result<RawWebSocket, WsError> {
     let dpi = CF_DPI_SPLIT.load(Ordering::Relaxed);
-    ws_connect_inner(dial_addr, domain, path, timeout, None, secure, dpi).await
+    ws_connect_explicit(dial_addr, domain, path, timeout, None, secure, dpi).await
 }
 
-// Prefer IPv4 for domain-based dials, but retain an IPv6 fallback. A
-// cellular network can be IPv6-only (464XLAT), so IPv4-only is not safe.
-// Both DNS lookup and all connection attempts remain within the caller's
-// original timeout; a failed preferred family never blacklists the domain.
+// Use IPv4 sockets only. On a network without IPv4/CLAT this deliberately
+// returns a connection error rather than silently opening an IPv6 socket.
+#[cfg(test)]
 fn partition_address_families(addrs: impl IntoIterator<Item = SocketAddr>)
     -> (Vec<SocketAddr>, Vec<SocketAddr>)
 {
@@ -1047,41 +1071,19 @@ fn partition_address_families(addrs: impl IntoIterator<Item = SocketAddr>)
     (v4, v6)
 }
 
-async fn connect_tcp_ipv4_preferred(host: &str, port: u16) -> std::io::Result<TcpStream> {
+pub(crate) async fn connect_tcp_ipv4_preferred(host: &str, port: u16) -> std::io::Result<TcpStream> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return TcpStream::connect(SocketAddr::new(ip, port)).await;
+        return match ip {
+            IpAddr::V4(_) => TcpStream::connect(SocketAddr::new(ip, port)).await,
+            IpAddr::V6(_) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "IPv6 disabled")),
+        };
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
-    let (ipv4, ipv6) = partition_address_families(addrs);
-    ldebug!("ARCH DNS event=family_candidates host={} ipv4={} ipv6={}",
-        host, ipv4.len(), ipv6.len());
-
-    match (ipv4.is_empty(), ipv6.is_empty()) {
-        (true, true) => Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound, "DNS returned no socket addresses"
-        )),
-        (false, true) => TcpStream::connect(ipv4.as_slice()).await,
-        (true, false) => TcpStream::connect(ipv6.as_slice()).await,
-        (false, false) => {
-            let v4_future = TcpStream::connect(ipv4.as_slice());
-            let v6_future = async {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                TcpStream::connect(ipv6.as_slice()).await
-            };
-            tokio::pin!(v4_future);
-            tokio::pin!(v6_future);
-            tokio::select! {
-                first = &mut v4_future => match first {
-                    Ok(stream) => Ok(stream),
-                    Err(_) => v6_future.await,
-                },
-                fallback = &mut v6_future => match fallback {
-                    Ok(stream) => Ok(stream),
-                    Err(_) => v4_future.await,
-                }
-            }
-        }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?
+        .filter(SocketAddr::is_ipv4).collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "DNS returned no IPv4 addresses"));
     }
+    TcpStream::connect(addrs.as_slice()).await
 }
 
 async fn ws_connect_inner(
@@ -1205,7 +1207,25 @@ async fn ws_connect_direct_scheduled(
         purpose.label(), queued_at.elapsed().as_millis(), DIRECT_SCHEDULER.available_global());
     let mode = DIRECT_STRATEGY_MODE.load(Ordering::Relaxed);
     let (secure, split, chosen_sni) = direct_route_options(mode, sni);
-    ws_connect_full_mode_opts(ip, domain, path, timeout, chosen_sni, secure, split).await
+    let result = ws_connect_full_mode_opts(ip, domain, path, timeout, chosen_sni, secure, split).await;
+    if MOBILE_NETWORK.load(Ordering::Relaxed)
+        && matches!(purpose, DialPurpose::Client)
+        && crate::strategy_benchmark::mobile_auto_available()
+        && sni.is_none()
+        && matches!(&result, Err(WsError::Timeout) | Err(WsError::Io(_)))
+    {
+        for alternate in [2, 3] {
+            if alternate == mode { continue; }
+            let (alt_secure, alt_split, alt_sni) = direct_route_options(alternate, None);
+            ldebug!("ARCH DIRECT event=alternate mode={} previous={}", alternate, mode);
+            match ws_connect_full_mode_opts(ip, domain, path, timeout, alt_sni, alt_secure, alt_split).await {
+                Ok(ws) => return Ok(ws),
+                Err(err) if is_http_status_error(&err, 429) => return Err(err),
+                Err(_) => {}
+            }
+        }
+    }
+    result
 }
 
 // wsConnect: пытается ip, при необходимости резолвит DoH
@@ -1221,7 +1241,7 @@ pub async fn ws_connect(
 fn direct_route_options(mode: i32, requested_sni: Option<&str>) -> (bool, bool, Option<&str>) {
     match mode {
         1 => (true, true, requested_sni), // TLS split
-        2 => (false, false, None),         // real plain WS 80
+        2 => (false, true, None),          // plain WS 80, same settings as benchmark
         3 => (true, false, Some(FRONTING_SNI)), // SNI fronting
         _ => (true, false, requested_sni),
     }
@@ -1294,6 +1314,20 @@ pub async fn connect_one_ws_full(
 ) -> Option<RawWebSocket> {
     // Поведение pool._connect_one: сначала fronting (sni=sprinthost.ru),
     // затем обычное соединение; Timeout/Reset → fronting fallback.
+    if MOBILE_NETWORK.load(Ordering::Relaxed)
+        || MANUAL_DIRECT_SELECTED.load(Ordering::Relaxed)
+        || DIRECT_STRATEGY_MODE.load(Ordering::Relaxed) != 0
+    {
+        // Pool entries must use the active profile, not a stale fronting-first preference.
+        for d in domains {
+            match ws_connect_direct_background(ip, d, path, timeout, None).await {
+                Ok(ws) => return Some(ws),
+                Err(WsError::Handshake(h)) if h.is_redirect() => continue,
+                Err(_) => return None,
+            }
+        }
+        return None;
+    }
     let fronting_first = crate::proxy::ws_pool_fronting_first();
     for d in domains {
         if fronting_first {
@@ -1401,7 +1435,7 @@ mod explicit_route_mode_tests {
         let (tls, split, _) = direct_route_options(1, None);
         assert!(tls && split);
         let (tls, split, sni) = direct_route_options(2, Some("ignored.example"));
-        assert!(!tls && !split && sni.is_none());
+        assert!(!tls && split && sni.is_none());
         let (tls, split, sni) = direct_route_options(3, None);
         assert!(tls && !split && sni == Some(FRONTING_SNI));
     }

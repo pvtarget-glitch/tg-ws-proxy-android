@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
-const DIAL_TIMEOUT: Duration = Duration::from_millis(3000);
+const DIAL_TIMEOUT: Duration = MOBILE_DIAL_TIMEOUT;
 const PONG_TIMEOUT: Duration = Duration::from_millis(900);
 const PROBE_CONCURRENCY: usize = 2;
 
@@ -61,7 +61,7 @@ fn candidates() -> Vec<Candidate> {
     let ip = resolve_configured_target(2, false)
         .unwrap_or_else(|| resolve_fallback_target(2, false, false));
     let host = ws_domains(2, false).into_iter().next().unwrap_or_default();
-    let cf = cf_domain().unwrap_or_default();
+    let cf = cf_domain().map(|domain| format!("kws2.{}", domain)).unwrap_or_default();
     let make_direct = |id, name, secure, dpi_split, sni| Candidate {
         id, name, host: host.clone(), dial_ip: ip.clone(),
         secure, dpi_split, sni, cf: false
@@ -128,7 +128,7 @@ async fn probe(c: Candidate) -> StrategyResult {
         Ok(ws) => {
             let pong = ws.probe_ping_pong(PONG_TIMEOUT).await;
             let latency_ms = began.elapsed().as_millis() as u64;
-            ws.close().await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
             match pong {
                 Ok(true) => StrategyResult {
                     id: c.id, name: c.name, ok: true, handshake: true,
@@ -230,6 +230,7 @@ pub fn apply_strategy(id: &str) -> bool {
         lwarn!("ARCH STRATEGY event=apply_rejected reason=cf_not_configured");
         return false;
     }
+    reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(p.direct_mode, Ordering::Relaxed);
     CFPROXY_ENABLED.store(p.cf_enabled, Ordering::Relaxed);
     DISABLE_SECURE.store(!p.cf_secure, Ordering::Relaxed);
@@ -246,6 +247,69 @@ pub fn apply_strategy(id: &str) -> bool {
     crate::cf_routes::reset();
     linfo!("ARCH STRATEGY event=manual_apply id={} direct_mode={} force_cf={}",
         id, p.direct_mode, p.force_cf);
+    true
+}
+
+static MOBILE_BASELINE: once_cell::sync::Lazy<parking_lot::Mutex<Option<(bool, bool)>>> =
+    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
+
+pub fn mobile_auto_available() -> bool {
+    let current = ACTIVE_STRATEGY_ID.read();
+    current.as_str() == "automatic" || current.starts_with("auto:")
+}
+
+pub fn reset_mobile_auto() {
+    if let Some((disable_secure, cf_split)) = MOBILE_BASELINE.lock().take() {
+        DISABLE_SECURE.store(disable_secure, Ordering::Relaxed);
+        CF_DPI_SPLIT.store(cf_split, Ordering::Relaxed);
+        DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
+        FORCE_CF_REGULAR.store(false, Ordering::Relaxed);
+        MANUAL_DIRECT_SELECTED.store(false, Ordering::Relaxed);
+        CF_AUTO_MODE.store(true, Ordering::Relaxed);
+        *ACTIVE_STRATEGY_ID.write() = "automatic".into();
+    }
+}
+
+pub fn mobile_candidate(report: &str) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_str(report).ok()?;
+    let current = ACTIVE_STRATEGY_ID.read().clone();
+    let current = current.strip_prefix("auto:").unwrap_or("direct_wss_443");
+    let cf_enabled = CFPROXY_ENABLED.load(Ordering::Relaxed);
+    json.get("results")?.as_array()?.iter().filter_map(|row| {
+        if row.get("ok")?.as_bool()? != true { return None; }
+        let id = row.get("id")?.as_str()?;
+        let p = profile(id)?;
+        if id == current || (p.force_cf && !cf_enabled) { return None; }
+        Some((row.get("latency_ms")?.as_u64()?, id))
+    }).min_by_key(|(latency, _)| *latency).map(|(_, id)| id.to_owned())
+}
+
+pub fn apply_mobile_strategy(id: &str) -> bool {
+    let Some(p) = profile(id) else { return false; };
+    if !MOBILE_NETWORK.load(Ordering::Relaxed) || !mobile_auto_available() {
+        return false;
+    }
+    if p.force_cf && (!CFPROXY_ENABLED.load(Ordering::Relaxed) || cf_domain().is_none()) {
+        return false;
+    }
+    let baseline = *MOBILE_BASELINE.lock().get_or_insert_with(|| (
+        DISABLE_SECURE.load(Ordering::Relaxed),
+        CF_DPI_SPLIT.load(Ordering::Relaxed)
+    ));
+    DIRECT_STRATEGY_MODE.store(p.direct_mode, Ordering::Relaxed);
+    DISABLE_SECURE.store(if p.force_cf { !p.cf_secure } else { baseline.0 }, Ordering::Relaxed);
+    CF_DPI_SPLIT.store(if p.force_cf { p.cf_split } else { baseline.1 }, Ordering::Relaxed);
+    FORCE_CF_REGULAR.store(p.force_cf, Ordering::Relaxed);
+    // Keep configured fallbacks enabled; never enable CF against user settings.
+    CF_AUTO_MODE.store(true, Ordering::Relaxed);
+    MANUAL_DIRECT_SELECTED.store(false, Ordering::Relaxed);
+    *ACTIVE_STRATEGY_ID.write() = format!("auto:{}", id);
+    WS_BLACKLIST.write().clear();
+    IP_FAIL_UNTIL.write().clear();
+    DC_FAIL_UNTIL.write().clear();
+    crate::cfproxy::clear_cfproxy_429_cooldowns();
+    crate::cf_routes::reset();
+    linfo!("ARCH STRATEGY event=mobile_auto_apply id={} scope=websocket_pong_only", id);
     true
 }
 

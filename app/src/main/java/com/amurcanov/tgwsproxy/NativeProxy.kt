@@ -12,6 +12,8 @@ interface ProxyLibrary : Library {
     fun StartProxy(host: String, port: Int, dcIps: String, secret: String, verbose: Int): Int
     fun StopProxy(): Int
     fun NetworkChanged(): Int
+    fun SetMobileNetwork(v: Int)
+    fun AutoSelectMobileStrategy(): Pointer?
     fun SetPoolSize(size: Int)
     fun SetBufferSizeKb(kb: Int)
     fun SetCfProxyCacheDir(cacheDir: String)
@@ -45,6 +47,13 @@ object NativeProxy {
     }
 
     fun resetNetworkPools(): Int = ProxyLibrary.INSTANCE.ResetNetworkPools()
+
+    fun setMobileNetwork(mobile: Boolean) = ProxyLibrary.INSTANCE.SetMobileNetwork(if (mobile) 1 else 0)
+
+    fun autoSelectMobileStrategy(): String? {
+        val ptr = ProxyLibrary.INSTANCE.AutoSelectMobileStrategy() ?: return null
+        return try { ptr.getString(0) } finally { ProxyLibrary.INSTANCE.FreeString(ptr) }
+    }
 
     /** Six independent WebSocket-PONG checks; never auto-applies the winner. */
     fun autoDetectStrategy(): String? {

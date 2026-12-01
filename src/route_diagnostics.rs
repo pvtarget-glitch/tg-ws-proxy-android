@@ -69,7 +69,7 @@ async fn probe_one(p: Probe) -> Outcome {
     let result = tokio::time::timeout(PROBE_TIMEOUT, attempt).await;
     let (ok, detail) = match result {
         Ok(Ok(ws)) => {
-            ws.close().await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
             (true, "ws_handshake_only".to_owned())
         }
         Ok(Err(err)) => (false, format!("ws_error:{}", err.compact())),
@@ -95,7 +95,7 @@ pub async fn run_route_diagnostics() -> String {
     if let Some(domain) = choose_cf_domain() {
         for (id, secure) in [("cf_ws_80", false), ("cf_wss_443", true)] {
             probes.push(Probe {
-                id, host: domain.clone(), dial_ip: domain.clone(), secure, cloudflare: true
+                id, host: format!("kws2.{}", domain), dial_ip: format!("kws2.{}", domain), secure, cloudflare: true
             });
         }
     }

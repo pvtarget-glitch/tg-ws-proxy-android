@@ -31,6 +31,61 @@ class ProxyService : Service() {
     private var networkManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var networkRefreshJob: Job? = null
+    private var mobileStrategyJob: Job? = null
+    private var healthWindowAt = 0L
+    private var healthErrors = 0L
+    private var healthDown = 0.0
+    private var lastMobileProbeAt = Long.MIN_VALUE / 2
+
+    private fun isCellularDefault(): Boolean {
+        val manager = networkManager
+            ?: getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            @Suppress("DEPRECATION")
+            return manager.activeNetworkInfo?.type == ConnectivityManager.TYPE_MOBILE
+        }
+        val cap = manager.activeNetwork?.let { manager.getNetworkCapabilities(it) } ?: return false
+        return cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                !cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }
+
+    private fun observeMobileHealth(raw: String) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val errors = listOf("err=", "media_early_close=", "regular_early_close=", "cf_media_short_fail=")
+            .sumOf { extractStat(raw, it).toLongOrNull() ?: 0L }
+        val down = parseHumanBytes(extractStat(raw, "down="))
+        if (!isCellularDefault() || healthWindowAt == 0L || errors < healthErrors || down < healthDown) {
+            healthWindowAt = now
+            healthErrors = errors
+            healthDown = down
+            return
+        }
+        if (now - healthWindowAt < 15_000L) return
+        val failures = errors - healthErrors
+        val delivered = down - healthDown
+        healthWindowAt = now
+        healthErrors = errors
+        healthDown = down
+        if (failures < 3 || delivered >= 4096.0 || now - lastMobileProbeAt < 60_000L ||
+            mobileStrategyJob?.isActive == true || _mobileStrategyStatus.value.startsWith("manual:")) return
+        lastMobileProbeAt = now
+        mobileStrategyJob = serviceScope.launch {
+            if (!_isRunning.value || stopInProgress || !isCellularDefault()) return@launch
+            _mobileStrategyStatus.value = "probing"
+            try {
+                val status = NativeProxy.autoSelectMobileStrategy() ?: "no_candidate"
+                if (isActive && _isRunning.value && !stopInProgress && isCellularDefault()
+                    && !_mobileStrategyStatus.value.startsWith("manual:")) {
+                    _mobileStrategyStatus.value = status
+                }
+                Log.i(TAG, "ARCH STRATEGY event=mobile_health_probe failures=$failures delivered=$delivered result=$status")
+            } catch (e: Exception) {
+                if (!_mobileStrategyStatus.value.startsWith("manual:")) _mobileStrategyStatus.value = "probe_failed"
+                Log.w(TAG, "ARCH STRATEGY event=mobile_probe_failed type=${e.javaClass.simpleName}")
+            }
+        }
+    }
     @Volatile private var lastNetworkState: String = ""
     @Volatile private var lastDefaultNetwork: String? = null
     @Volatile private var lastTransportFingerprint: String? = null
@@ -68,6 +123,13 @@ class ProxyService : Service() {
             delay(800.milliseconds)
             if (!_isRunning.value || stopInProgress) return@launch
             try {
+                val cellular = isCellularDefault()
+                NativeProxy.setMobileNetwork(cellular)
+                healthWindowAt = 0L
+                lastMobileProbeAt = Long.MIN_VALUE / 2
+                if (!_mobileStrategyStatus.value.startsWith("manual:")) {
+                    _mobileStrategyStatus.value = if (cellular) "monitoring" else ""
+                }
                 val result = NativeProxy.networkChanged()
                 Log.i("TgWsProxy", "ARCH NETWORK event=refresh reason=$reason native_result=$result")
             } catch (e: Throwable) {
@@ -84,7 +146,7 @@ class ProxyService : Service() {
                 val previous = lastDefaultNetwork
                 lastDefaultNetwork = id
                 Log.i("TgWsProxy", "ARCH NETWORK event=available network=$id previous=${previous ?: "none"}")
-                if (previous != null && previous != id) {
+                if (previous != id && _isRunning.value) {
                     scheduleNativeNetworkRefresh("default_network_changed")
                 }
             }
@@ -110,7 +172,7 @@ class ProxyService : Service() {
                 val fingerprint = transportFingerprint(id, caps)
                 val previous = lastTransportFingerprint
                 lastTransportFingerprint = fingerprint
-                if (previous != null && previous != fingerprint) {
+                if (previous != fingerprint && _isRunning.value) {
                     scheduleNativeNetworkRefresh("transport_changed")
                 }
             }
@@ -190,6 +252,10 @@ class ProxyService : Service() {
         private const val STATS_UPDATE_MS = 3_000L
         private const val NOTIFICATION_MIN_UPDATE_MS = 3_000L
         private const val NATIVE_STOP_WAIT_MS = 3_000L
+
+        private val _mobileStrategyStatus = MutableStateFlow("")
+        val mobileStrategyStatus: StateFlow<String> = _mobileStrategyStatus
+        fun markManualStrategy(id: String) { _mobileStrategyStatus.value = "manual:$id" }
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning
@@ -307,6 +373,11 @@ class ProxyService : Service() {
             }
 
             try {
+                val cellular = isCellularDefault()
+                NativeProxy.setMobileNetwork(cellular)
+                _mobileStrategyStatus.value = if (cellular) "monitoring" else ""
+                healthWindowAt = 0L
+                lastMobileProbeAt = Long.MIN_VALUE / 2
                 NativeProxy.setPoolSize(poolSize)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
                 NativeProxy.setCfProxyConfig(cfEnabled, cfPriority, cfDomain)
@@ -360,6 +431,7 @@ class ProxyService : Service() {
                 if (_isRunning.value && !stopInProgress) {
                     try {
                         val rawStats = NativeProxy.getStats() ?: continue
+                        observeMobileHealth(rawStats)
                         val upRaw = extractStat(rawStats, "up=")
                         val downRaw = extractStat(rawStats, "down=")
                         val activeConns = extractStat(rawStats, "active=")
@@ -569,6 +641,10 @@ class ProxyService : Service() {
         _isRunning.value = isRunning
         if (!isRunning) {
             _isVerifiedRunning.value = false
+            mobileStrategyJob?.cancel()
+            mobileStrategyJob = null
+            _mobileStrategyStatus.value = ""
+            healthWindowAt = 0L
         }
         ProxyTileService.requestSync(this)
     }

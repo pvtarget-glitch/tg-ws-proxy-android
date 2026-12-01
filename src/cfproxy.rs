@@ -3,6 +3,7 @@ use crate::ws::{is_http_status_error, ws_connect_once, RawWebSocket, WsError};
 use crate::{ldebug, lerror, linfo, lwarn};
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -441,41 +442,31 @@ struct DohResponse {
 static DOH_CACHE: Lazy<parking_lot::RwLock<std::collections::HashMap<String, (String, Instant)>>> =
     Lazy::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
 
+static DOH_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 // DNS results are tied to the active Android network. An address cached on
 // Wi-Fi must not be trusted blindly after switching to cellular (or back).
 pub fn clear_doh_cache() {
-    let count = DOH_CACHE.read().len();
-    DOH_CACHE.write().clear();
+    let mut cache = DOH_CACHE.write();
+    let count = cache.len();
+    DOH_GENERATION.fetch_add(1, Ordering::SeqCst);
+    cache.clear();
     ldebug!("ARCH DNS event=cache_reset entries={}", count);
 }
 
 pub fn cached_doh_ip(domain: &str) -> Option<String> {
     DOH_CACHE.read().get(domain)
-        .and_then(|(ip, expires)| (Instant::now() < *expires).then(|| ip.clone()))
+        .and_then(|(ip, expires)| (Instant::now() < *expires && ip.parse::<std::net::Ipv4Addr>().is_ok()).then(|| ip.clone()))
 }
 
 fn pick_preferred_ip(candidates: &[String]) -> String {
-    let mut fallback_v6 = String::new();
-    for c in candidates {
-        let c = c.trim();
-        if let Ok(ip) = c.parse::<std::net::IpAddr>() {
-            match ip {
-                std::net::IpAddr::V4(v4) => return v4.to_string(),
-                std::net::IpAddr::V6(v6) => {
-                    if fallback_v6.is_empty() {
-                        fallback_v6 = v6.to_string();
-                    }
-                }
-            }
-        }
-    }
-    fallback_v6
+    candidates.iter().find_map(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| ip.to_string()).unwrap_or_default()
 }
 
 pub async fn resolve_doh(domain: &str) -> Option<String> {
-    if let Some(ip) = cached_doh_ip(domain) {
-        return Some(ip);
-    }
+    let generation = DOH_GENERATION.load(Ordering::SeqCst);
+    if let Some(ip) = cached_doh_ip(domain) { return Some(ip); }
 
     let endpoints = [
         "https://cloudflare-dns.com/dns-query",
@@ -483,102 +474,49 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
         "https://dns.quad9.net/dns-query",
         "https://dns.adguard-dns.com/dns-query",
     ];
-
     let client = reqwest::Client::builder()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
         .timeout(Duration::from_millis(1500))
-        .build()
-        .ok()?;
-
-    let (tx, mut rx) = tokio::sync::mpsc::channel(endpoints.len() + 1);
-    let mut tasks = Vec::new();
-
-    for u in endpoints {
+        .build().ok()?;
+    // Dropping JoinSet aborts its outstanding tasks, including when a caller
+    // is canceled because the network or route changed.
+    let mut tasks = tokio::task::JoinSet::new();
+    for endpoint in endpoints {
         let client = client.clone();
-        let domain = domain.to_string();
-        let tx = tx.clone();
-        tasks.push(tokio::spawn(async move {
-            let full = format!("{}?name={}&type=A", u, domain);
-            if let Ok(resp) = client
-                .get(&full)
-                .header("Accept", "application/dns-json")
-                .send()
-                .await
-            {
-                if resp.status().as_u16() == 200 {
-                    if let Ok(r) = resp.json::<DohResponse>().await {
-                        for ans in r.answer {
-                            if ans.type_ == 1 {
-                                let _ = tx.send(Some(ans.data)).await;
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = tx.send(None).await;
-        }));
+        let domain = domain.to_owned();
+        tasks.spawn(async move {
+            let response = client.get(endpoint)
+                .query(&[("name", domain.as_str()), ("type", "A")])
+                .header("Accept", "application/dns-json").send().await.ok()?;
+            if !response.status().is_success() { return None; }
+            let response = response.json::<DohResponse>().await.ok()?;
+            response.answer.into_iter().filter(|a| a.type_ == 1)
+                .find_map(|a| a.data.parse::<std::net::Ipv4Addr>().ok())
+                .map(|ip| ip.to_string())
+        });
     }
-
-    // UDP-резолв через системный resolver как дополнительный кандидат
-    {
-        let domain2 = domain.to_string();
-        let tx = tx.clone();
-        tasks.push(tokio::spawn(async move {
-            let host = format!("{}:443", domain2);
-            if let Ok(Ok(addrs)) = tokio::time::timeout(
-                Duration::from_millis(1500),
-                tokio::net::lookup_host(host),
-            )
-            .await
-            {
-                let ips: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
-                let p = pick_preferred_ip(&ips);
-                if !p.is_empty() {
-                    let _ = tx.send(Some(p)).await;
-                    return;
-                }
-            }
-            let _ = tx.send(None).await;
-        }));
-    }
-
-    drop(tx); // Чтобы rx.recv() завершился, когда все таски завершатся
-
-    let deadline = tokio::time::sleep(Duration::from_millis(1500));
-    tokio::pin!(deadline);
-
-    let mut final_ip = None;
-    loop {
-        tokio::select! {
-            _ = &mut deadline => {
-                break;
-            }
-            msg = rx.recv() => {
-                match msg {
-                    Some(Some(ip)) => {
-                        final_ip = Some(ip);
-                        break;
-                    }
-                    Some(None) => {} // Таска ничего не нашла
-                    None => break,   // Все таски завершились
-                }
-            }
+    let host = domain.to_owned();
+    tasks.spawn(async move {
+        let addrs = tokio::net::lookup_host((host.as_str(), 443)).await.ok()?;
+        let ips: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
+        let ip = pick_preferred_ip(&ips);
+        (!ip.is_empty()).then_some(ip)
+    });
+    let result = tokio::time::timeout(Duration::from_millis(1500), async {
+        while let Some(join) = tasks.join_next().await {
+            if let Ok(Some(ip)) = join { return Some(ip); }
         }
-    }
+        None
+    }).await.ok().flatten();
+    tasks.abort_all();
 
-    // Отменяем все незавершенные фоновые таски (исправление утечки)
-    for t in tasks {
-        t.abort();
+    let ip = result?;
+    let mut cache = DOH_CACHE.write();
+    if generation != DOH_GENERATION.load(Ordering::SeqCst) {
+        return None; // Never publish an answer obtained on a previous network.
     }
-
-    if let Some(ip) = &final_ip {
-        DOH_CACHE.write().insert(
-            domain.to_string(),
-            (ip.clone(), Instant::now() + Duration::from_secs(300)),
-        );
-    }
-    
-    final_ip
+    cache.insert(domain.to_owned(), (ip.clone(), Instant::now() + Duration::from_secs(300)));
+    Some(ip)
 }
 
 // ---------------------------------------------------------------------------

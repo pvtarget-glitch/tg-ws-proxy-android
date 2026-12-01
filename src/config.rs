@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 1443;
 pub const TCP_NODELAY: bool = true;
+pub static MOBILE_NETWORK: AtomicBool = AtomicBool::new(false);
+pub const MOBILE_DIAL_TIMEOUT: Duration = Duration::from_millis(2500);
 pub const DEFAULT_RECV_BUF: usize = 256 * 1024;
 pub const DEFAULT_SEND_BUF: usize = 256 * 1024;
 pub const DEFAULT_POOL_SZ: i32 = 4;

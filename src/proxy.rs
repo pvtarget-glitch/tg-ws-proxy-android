@@ -1416,16 +1416,16 @@ pub async fn tcp_connect_any_port(dst: &str, preferred: u16, label: &str) -> Opt
     }
 
     let mut set: tokio::task::JoinSet<(u16, std::io::Result<TcpStream>)> = tokio::task::JoinSet::new();
-    let deadline = tokio::time::Instant::now() + TCP_CONNECT_TIMEOUT + TCP_SECOND_PORT_DELAY;
+    let mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
+    let connect_timeout = if mobile { TCP_CONNECT_TIMEOUT.min(MOBILE_DIAL_TIMEOUT) } else { TCP_CONNECT_TIMEOUT };
+    let second_delay = if mobile { TCP_SECOND_PORT_DELAY.min(Duration::from_millis(300)) } else { TCP_SECOND_PORT_DELAY };
+    let deadline = tokio::time::Instant::now() + connect_timeout + second_delay;
     let mut pending = order.into_iter();
     let spawn = |set: &mut tokio::task::JoinSet<(u16, std::io::Result<TcpStream>)>, port: u16| {
-        let addr = if dst.contains(':') {
-            format!("[{}]:{}", dst, tcp_real_port(port))
-        } else {
-            format!("{}:{}", dst, tcp_real_port(port))
-        };
+        let host = dst.to_owned();
+        let actual_port = tcp_real_port(port);
         set.spawn(async move {
-            let r = match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
+            let r = match tokio::time::timeout(connect_timeout, connect_tcp_ipv4_preferred(&host, actual_port)).await {
                 Ok(r) => r,
                 Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
             };
@@ -1436,7 +1436,7 @@ pub async fn tcp_connect_any_port(dst: &str, preferred: u16, label: &str) -> Opt
     if let Some(p) = order_first {
         spawn(&mut set, p);
     }
-    let mut next_at = tokio::time::Instant::now() + TCP_SECOND_PORT_DELAY;
+    let mut next_at = tokio::time::Instant::now() + second_delay;
     let mut errors: Vec<String> = Vec::new();
     let mut started: Vec<u16> = Vec::new();
     if let Some(p) = order_first {
@@ -1457,6 +1457,7 @@ pub async fn tcp_connect_any_port(dst: &str, preferred: u16, label: &str) -> Opt
                 let Some(Ok((port, r))) = joined else { continue };
                 match r {
                     Ok(stream) => {
+                        let _ = stream.set_nodelay(true);
                         TCP_FAIL_UNTIL.lock().remove(dst);
                         let prev = TCP_PORT_PREF.lock().insert(dst.to_string(), port);
                         if port != preferred && prev != Some(port) {
@@ -1478,7 +1479,7 @@ pub async fn tcp_connect_any_port(dst: &str, preferred: u16, label: &str) -> Opt
             if let Some(p) = pending.next() {
                 spawn(&mut set, p);
                 started.push(p);
-                next_at = tokio::time::Instant::now() + TCP_SECOND_PORT_DELAY;
+                next_at = tokio::time::Instant::now() + second_delay;
             }
         }
         if tokio::time::Instant::now() >= deadline {
@@ -2464,7 +2465,8 @@ pub async fn connect_direct_ws(
                 break;
             }
             Err(WsError::Timeout) => {
-                // Как в оригинале: таймаут прерывает перебор, all_redirects не трогаем.
+                // Timeout is not an HTTP redirect and must not blacklist the route.
+                all_redirects = false;
                 STATS.ws_errors.fetch_add(1, Ordering::Relaxed);
                 break;
             }
