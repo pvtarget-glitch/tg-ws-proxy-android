@@ -62,6 +62,9 @@ fun ConnectionTab(settingsStore: SettingsStore) {
     val savedPort by settingsStore.port.collectAsStateWithLifecycle(initialValue = "1443")
     val savedBindIp by settingsStore.bindIp.collectAsStateWithLifecycle(initialValue = "127.0.0.1")
     val savedCfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
+    val savedCfMedia by settingsStore.cfMediaExperimental.collectAsStateWithLifecycle(initialValue = false)
+    val personalWorker by settingsStore.personalCfWorker.collectAsStateWithLifecycle(initialValue = "")
+    var showWorkerWizard by rememberSaveable { mutableStateOf(false) }
     val savedPoolSize by settingsStore.poolSize.collectAsStateWithLifecycle(initialValue = 4)
     val savedSecretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
 
@@ -163,6 +166,10 @@ fun ConnectionTab(settingsStore: SettingsStore) {
         },
         label = "connection_status_color"
     )
+
+    if (showWorkerWizard) {
+        CfWorkerWizardDialog(settingsStore, personalWorker) { showWorkerWizard = false }
+    }
 
     if (routeProbeReport != null) {
         AlertDialog(
@@ -488,6 +495,9 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                                 else -> "LTE: ${mobileStrategyStatus}"
                             }
                             Text(mobileLabel, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (savedCfEnabled && savedCfMedia && personalWorker.isBlank()) {
+                            CfWorkerWizardCard(personalWorker) { showWorkerWizard = true }
                         }
                         ProxyStatusPanel(
                             cfEnabled = savedCfEnabled,

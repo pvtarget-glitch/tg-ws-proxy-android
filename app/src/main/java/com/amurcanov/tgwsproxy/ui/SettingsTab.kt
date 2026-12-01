@@ -91,6 +91,8 @@ fun SettingsTab(settingsStore: SettingsStore) {
     val savedCfMediaExperimental by settingsStore.cfMediaExperimental.collectAsStateWithLifecycle(initialValue = false)
     val savedCustomDomainEnabled by settingsStore.customCfDomainEnabled.collectAsStateWithLifecycle(initialValue = false)
     val savedCustomDomain by settingsStore.customCfDomain.collectAsStateWithLifecycle(initialValue = "")
+    val personalWorker by settingsStore.personalCfWorker.collectAsStateWithLifecycle(initialValue = "")
+    var showWorkerWizard by rememberSaveable { mutableStateOf(false) }
     val autoStartOnBoot by settingsStore.autoStartOnBoot.collectAsStateWithLifecycle(initialValue = false)
     val savedSecretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
 
@@ -156,6 +158,10 @@ fun SettingsTab(settingsStore: SettingsStore) {
 
     var showIpSetupDialog by rememberSaveable { mutableStateOf(false) }
     val scrollState = rememberScrollState()
+
+    if (showWorkerWizard) {
+        CfWorkerWizardDialog(settingsStore, personalWorker) { showWorkerWizard = false }
+    }
 
     if (showIpSetupDialog) {
         IpSetupDialog(
@@ -411,6 +417,14 @@ fun SettingsTab(settingsStore: SettingsStore) {
                 )
             }
 
+
+            CfWorkerWizardCard(personalWorker) {
+                // Finish pending settings writes before the wizard edits DataStore.
+                scope.launch {
+                    saveJob?.join()
+                    showWorkerWizard = true
+                }
+            }
 
             if (cfEnabled) {
                 Row(

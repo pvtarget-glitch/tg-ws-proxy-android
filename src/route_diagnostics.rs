@@ -84,6 +84,39 @@ async fn probe_one(p: Probe) -> Outcome {
     }
 }
 
+/// Test a user-provided Worker over HTTPS. No Telegram credentials or
+/// payload are sent, and a 101 proves reachability only.
+pub async fn probe_cf_worker(domain: &str) -> String {
+    let labels: Vec<&str> = domain.split('.').collect();
+    let valid = domain.len() <= 253 && labels.len() >= 4
+        && domain.ends_with(".workers.dev")
+        && labels.iter().all(|l| !l.is_empty() && l.len() <= 63
+            && !l.starts_with('-') && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+    if !valid {
+        return serde_json::json!({"ok": false, "detail": "invalid_domain"}).to_string();
+    }
+    let started = Instant::now();
+    let dst = resolve_fallback_target(2, false, false);
+    let path = format!("{}?dst={}&dc=2", WS_PATH, dst);
+    let budget = Duration::from_secs(5);
+    let result = tokio::time::timeout(budget,
+        ws_connect_once_full(domain, domain, &path, budget, None, true)).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let (ok, detail) = match result {
+        Ok(Ok(ws)) => {
+            let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
+            (true, "http_101".to_owned())
+        }
+        Ok(Err(err)) => (false, err.compact()),
+        Err(_) => (false, "timeout".to_owned()),
+    };
+    serde_json::json!({
+        "ok": ok, "detail": detail, "elapsed_ms": elapsed_ms,
+        "scope": "websocket_handshake_only", "full_media_download_verified": false
+    }).to_string()
+}
+
 pub async fn run_route_diagnostics() -> String {
     // The test is intentionally opt-in and does not race 10+ connections
     // against a shaped cellular base station.
