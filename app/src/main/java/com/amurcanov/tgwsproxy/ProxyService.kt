@@ -433,8 +433,16 @@ class ProxyService : Service() {
                 lastMobileProbeAt = Long.MIN_VALUE / 2
                 NativeProxy.setPoolSize(poolSize)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
-                NativeProxy.setCfProxyConfig(cfEnabled, cfPriority, cfDomain)
-                NativeProxy.setCfMediaEnabled(cfEnabled && cfMediaExperimental)
+                // Use persisted configuration before native StartProxy, not
+                // potentially stale service intent extras from an earlier run.
+                val workerConfig = runBlocking {
+                    withTimeout(5000L) { SettingsStore(applicationContext).workerConfiguration.first() }
+                }
+                NativeProxy.setCfProxyConfig(workerConfig.cfEnabled, cfPriority, workerConfig.domains)
+                NativeProxy.setCfMediaEnabled(workerConfig.mediaEnabled)
+                lastCfEnabled = workerConfig.cfEnabled
+                lastCfMediaExperimental = workerConfig.mediaEnabled
+                lastCfDomain = workerConfig.domains
                 // Read the latest settings on every start/restart, rather
                 // than putting credentials into Android service intents.
                 val upstream = runBlocking {
@@ -451,7 +459,7 @@ class ProxyService : Service() {
                 }
                 lastBuiltinDpiMode = builtinMode
                 Log.i(TAG, "ARCH SOCKS5 event=config mode=${upstream.mode} builtin=${builtinMode}")
-                Log.i(TAG, "ARCH MEDIA_CF event=config enabled=${cfEnabled && cfMediaExperimental} experimental=true")
+                Log.i(TAG, "ARCH MEDIA_CF event=config enabled=${workerConfig.mediaEnabled} personal_worker=${workerConfig.domain.isNotBlank()}")
                 val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 1)
                 if (result == 0) {
                     serviceScope.launch {

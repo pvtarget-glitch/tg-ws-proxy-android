@@ -101,6 +101,8 @@ impl MediaCfGate {
     }
 
     pub fn route_available(&self, dc: i32, route: &str, now: f64) -> bool {
+        // Explicitly configured Workers (including custom worker: domains)
+        // are never blocked by the public media payload heuristic.
         if route.strip_prefix("worker:").is_some_and(crate::config::is_personal_worker) {
             return true;
         }
@@ -136,6 +138,11 @@ impl MediaCfPermit<'_> {
         // A personal Worker is not subject to the public media EOF heuristic.
         // Explicit upstream rate limits and connection-level failures remain respected.
         if route.strip_prefix("worker:").is_some_and(crate::config::is_personal_worker) {
+            // Discard any legacy entry for this Worker rather than retaining
+            // an obsolete penalty from an earlier configuration.
+            if let Some(slot) = slots.get_mut(&self.dc) {
+                slot.routes.remove(route);
+            }
             return 0.0;
         }
         if let Some(domain) = route.strip_prefix("cf:") {
@@ -198,6 +205,8 @@ mod tests {
         let gate = MediaCfGate::default();
         let permit = gate.acquire(2, 10.0).unwrap();
         assert_eq!(permit.record_route("cf:a.example", 11.0, true), 30.0);
+        assert_eq!(permit.record_route("worker:own.account.workers.dev", 11.0, true), 0.0);
+        assert!(gate.route_available(2, "worker:own.account.workers.dev", 11.0));
         drop(permit);
         assert!(!gate.route_available(2, "cf:a.example", 15.0));
         assert!(gate.route_available(2, "cf:b.example", 15.0));

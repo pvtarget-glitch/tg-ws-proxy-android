@@ -196,12 +196,13 @@ pub fn builtin_direct_mode() -> Option<i32> {
 }
 
 pub fn is_personal_worker(domain: &str) -> bool {
-    domain.ends_with(".workers.dev")
+    domain.ends_with(".workers.dev") || CF_WORKER_DOMAINS.read().iter().any(|d| d == domain)
 }
 
+/// Worker domains come only from explicit user configuration. They are
+/// independent of the public CF flag, which strategy selection may change.
 pub fn personal_worker_configured() -> bool {
-    CFPROXY_ENABLED.load(Ordering::Relaxed)
-        && CF_WORKER_DOMAINS.read().iter().any(|d| is_personal_worker(d))
+    !CF_WORKER_DOMAINS.read().is_empty()
 }
 pub static FORCE_CF_REGULAR: AtomicBool = AtomicBool::new(false);
 pub static MANUAL_DIRECT_SELECTED: AtomicBool = AtomicBool::new(false);
@@ -217,8 +218,16 @@ pub static CF_MEDIA: AtomicBool = AtomicBool::new(false);
 
 /// Медиа-соединение не должно уходить в CF (и не должно из-за CF-фолбэка
 /// пропускать прямой путь по чёрному списку / cooldown).
+pub fn media_cf_enabled_for(public_enabled: bool, personal_worker: bool) -> bool {
+    public_enabled || personal_worker
+}
+
+pub fn media_cf_enabled() -> bool {
+    media_cf_enabled_for(CF_MEDIA.load(Ordering::Relaxed), personal_worker_configured())
+}
+
 pub fn media_skips_cf(is_media: bool) -> bool {
-    is_media && !CF_MEDIA.load(Ordering::Relaxed)
+    is_media && !media_cf_enabled()
 }
 
 #[cfg(not(test))]
@@ -788,7 +797,9 @@ mod auto_dc_tests {
 
     #[test]
     fn media_never_goes_through_cf_by_default() {
-        assert!(media_skips_cf(true));
+        assert!(!media_cf_enabled_for(false, false));
+        assert!(media_cf_enabled_for(false, true));
+        assert!(media_cf_enabled_for(true, false));
         assert!(!media_skips_cf(false));
     }
 
