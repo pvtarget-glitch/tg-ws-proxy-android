@@ -10,6 +10,7 @@ pub mod connection_manager;
 pub mod transport_policy;
 pub mod pool_policy;
 pub mod media_cf;
+pub mod route_diagnostics;
 
 use config::*;
 use once_cell::sync::OnceCell;
@@ -85,7 +86,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.5.3-diag3");
+    linfo!("Rust diagnostics build: 1.2.5.4-neteval");
     cfproxy::clear_cfproxy_429_cooldowns();
     cf_routes::reset();
     proxy::reset_tcp_port_pref();
@@ -221,6 +222,14 @@ pub extern "C" fn NetworkChanged() -> c_int {
         linfo!("ARCH NETWORK event=native_change result=ok active_sessions=preserved");
     });
     0
+}
+
+/// Read-only, bounded WebSocket diagnostics. Call off the Android UI thread.
+/// The returned string must be released through FreeString.
+#[unsafe(no_mangle)]
+pub extern "C" fn ProbeRoutesJSON() -> *mut c_char {
+    let report = runtime().block_on(route_diagnostics::run_route_diagnostics());
+    CString::new(report).expect("JSON report unexpectedly contained NUL").into_raw()
 }
 
 #[unsafe(no_mangle)]
