@@ -177,6 +177,32 @@ pub static CF_AUTO_MODE: AtomicBool = AtomicBool::new(true);
 // 0=normal WSS, 1=WSS fragmented TLS, 2=plain WS 80, 3=fronting TLS.
 // These affect *future* direct dials only; established sessions are preserved.
 pub static DIRECT_STRATEGY_MODE: AtomicI32 = AtomicI32::new(0);
+// UI preference: 0=auto, 1=multi-split, 2=split+urgent, 3=CF.
+pub static BUILTIN_DPI_PREFERENCE: AtomicI32 = AtomicI32::new(0);
+
+/// Wire modes for BuiltinDpiStream: 0=plain, 1=legacy split,
+/// 2=multi-split, 3=multi-split plus experimental TCP urgent data.
+pub fn builtin_direct_mode() -> Option<i32> {
+    match BUILTIN_DPI_PREFERENCE.load(Ordering::Relaxed) {
+        1 => Some(2),
+        2 => Some(3),
+        3 => None,
+        _ => match DIRECT_STRATEGY_MODE.load(Ordering::Relaxed) {
+            4 => Some(2),
+            5 => Some(3),
+            _ => None,
+        },
+    }
+}
+
+pub fn is_personal_worker(domain: &str) -> bool {
+    domain.ends_with(".workers.dev")
+}
+
+pub fn personal_worker_configured() -> bool {
+    CFPROXY_ENABLED.load(Ordering::Relaxed)
+        && CF_WORKER_DOMAINS.read().iter().any(|d| is_personal_worker(d))
+}
 pub static FORCE_CF_REGULAR: AtomicBool = AtomicBool::new(false);
 pub static MANUAL_DIRECT_SELECTED: AtomicBool = AtomicBool::new(false);
 pub static ACTIVE_STRATEGY_ID: Lazy<RwLock<String>> =

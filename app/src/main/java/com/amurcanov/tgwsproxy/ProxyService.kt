@@ -54,7 +54,7 @@ class ProxyService : Service() {
     }
 
     private fun observeMobileHealth(raw: String) {
-        if (lastUpstreamMode != 0) return
+        if (lastBuiltinDpiMode != 0) return
         val now = android.os.SystemClock.elapsedRealtime()
         val errors = listOf("err=", "media_early_close=", "regular_early_close=", "cf_media_short_fail=")
             .sumOf { extractStat(raw, it).toLongOrNull() ?: 0L }
@@ -77,7 +77,7 @@ class ProxyService : Service() {
     }
 
     private fun launchMobileProbe(reason: String, failures: Long = 0L, delivered: Double = 0.0) {
-        if (lastUpstreamMode != 0) return
+        if (lastBuiltinDpiMode != 0) return
         if (mobileStrategyJob?.isActive == true || _mobileStrategyStatus.value.startsWith("manual:")) return
         lastMobileProbeAt = android.os.SystemClock.elapsedRealtime()
         mobileStrategyJob = serviceScope.launch {
@@ -237,7 +237,7 @@ class ProxyService : Service() {
     private var lastPort: Int = 1443
     private var lastIps: String = ""
     private var lastPoolSize: Int = 4
-    @Volatile private var lastUpstreamMode: Int = 0
+    @Volatile private var lastBuiltinDpiMode: Int = 0
     private var lastCfEnabled: Boolean = true
     private var lastCfMediaExperimental: Boolean = false
     private var lastCfPriority: Boolean = true
@@ -443,8 +443,14 @@ class ProxyService : Service() {
                 if (!upstream.isValid() || !NativeProxy.setUpstreamSocks5(upstream.nativeAddress(), upstream.mode)) {
                     throw IllegalStateException("Некорректная конфигурация SOCKS5")
                 }
-                lastUpstreamMode = upstream.mode
-                Log.i(TAG, "ARCH SOCKS5 event=config mode=${upstream.mode}")
+                val builtinMode = runBlocking {
+                    withTimeout(5000L) { SettingsStore(applicationContext).builtinDpiMode.first() }
+                }
+                if (!NativeProxy.setBuiltinDpiMode(builtinMode)) {
+                    throw IllegalStateException("Некорректный транспортный режим")
+                }
+                lastBuiltinDpiMode = builtinMode
+                Log.i(TAG, "ARCH SOCKS5 event=config mode=${upstream.mode} builtin=${builtinMode}")
                 Log.i(TAG, "ARCH MEDIA_CF event=config enabled=${cfEnabled && cfMediaExperimental} experimental=true")
                 val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 1)
                 if (result == 0) {
@@ -454,6 +460,7 @@ class ProxyService : Service() {
                             _isVerifiedRunning.value = true
                             updateNotification(getString(R.string.notification_running), force = true)
                             Log.i(TAG, "Proxy ready: listening on port $port")
+                            if (isCellularDefault() && lastBuiltinDpiMode == 0) launchMobileProbe("start")
                         }
                     }
                 } else {

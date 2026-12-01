@@ -130,18 +130,68 @@ static TLS_CONFIG_FRONTING: Lazy<Arc<ClientConfig>> = Lazy::new(|| TLS_CONFIG.cl
 // Включается только для CF-маршрутов; прямые соединения к Telegram не трогаем.
 // ---------------------------------------------------------------------------
 
-pub struct DpiStream {
+pub struct BuiltinDpiStream {
     inner: TcpStream,
     split_sni: Option<Vec<u8>>,
+    mode: i32,
+    first_chunk_sent: bool,
+    urgent_pending: bool,
     queue: std::collections::VecDeque<(Vec<u8>, usize)>,
     inter_chunk_delay: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
-impl DpiStream {
+// Preserve the internal TLS stream type used by the existing WS implementation.
+pub type DpiStream = BuiltinDpiStream;
+
+fn multi_split(buf: &[u8], name: &[u8]) -> Vec<Vec<u8>> {
+    if buf.len() < 3 { return vec![buf.to_vec()]; }
+    let middle = if name.is_empty() { None } else {
+        buf.windows(name.len()).position(|w| w == name).map(|pos| pos + name.len()/2)
+    }.unwrap_or(buf.len()/2);
+    let mut cuts = vec![1, 2, middle.clamp(2, buf.len()-1), buf.len()];
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut start = 0;
+    cuts.into_iter().map(|end| {
+        let part = buf[start..end].to_vec();
+        start = end;
+        part
+    }).collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn send_urgent_byte(stream: &TcpStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let byte = [0u8];
+    // One TCP urgent byte; no raw sockets, root or VPN service.
+    // The peer may reject it or handle it inline; failure is a failed route.
+    let sent = unsafe {
+        libc::send(stream.as_raw_fd(), byte.as_ptr().cast(), byte.len(),
+            libc::MSG_OOB | libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+    };
+    if sent == 1 { Ok(()) }
+    else if sent < 0 { Err(std::io::Error::last_os_error()) }
+    else { Err(std::io::ErrorKind::WriteZero.into()) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn send_urgent_byte(_stream: &TcpStream) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "TCP urgent mode unsupported on this platform"))
+}
+
+impl BuiltinDpiStream {
     pub fn new(inner: TcpStream, split_sni: Option<&str>) -> Self {
-        DpiStream {
+        Self::with_mode(inner, split_sni, if split_sni.is_some() { 1 } else { 0 })
+    }
+
+    pub fn with_mode(inner: TcpStream, name: Option<&str>, mode: i32) -> Self {
+        let _ = inner.set_nodelay(true);
+        Self {
             inner,
-            split_sni: split_sni.map(|s| s.as_bytes().to_vec()),
+            split_sni: (mode != 0).then(|| name.unwrap_or("").as_bytes().to_vec()),
+            mode,
+            first_chunk_sent: false,
+            urgent_pending: mode == 3,
             queue: std::collections::VecDeque::new(),
             inter_chunk_delay: None,
         }
@@ -155,9 +205,20 @@ impl DpiStream {
                 }
                 self.inter_chunk_delay = None;
             }
-            let Some((chunk, off)) = self.queue.front_mut() else {
-                return Poll::Ready(Ok(()));
-            };
+            if self.queue.is_empty() { return Poll::Ready(Ok(())); }
+            if self.urgent_pending && self.first_chunk_sent {
+                match self.inner.poll_write_ready(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+                match self.inner.try_io(tokio::io::Interest::WRITABLE, || send_urgent_byte(&self.inner)) {
+                    Ok(()) => self.urgent_pending = false,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+            let (chunk, off) = self.queue.front_mut().expect("nonempty write queue");
             while *off < chunk.len() {
                 match Pin::new(&mut self.inner).poll_write(cx, &chunk[*off..]) {
                     Poll::Ready(Ok(0)) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
@@ -171,9 +232,10 @@ impl DpiStream {
                 other => return other,
             }
             self.queue.pop_front();
+            self.first_chunk_sent = true;
             if !self.queue.is_empty() {
                 // Separate writes; TCP segmentation itself remains under OS control.
-                self.inter_chunk_delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(5))));
+                self.inter_chunk_delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(if self.mode >= 2 { 3 } else { 5 }))));
             }
         }
     }
@@ -213,7 +275,7 @@ pub fn split_tls_record(buf: &[u8], sni: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(out)
 }
 
-impl AsyncRead for DpiStream {
+impl AsyncRead for BuiltinDpiStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -232,7 +294,7 @@ impl AsyncRead for DpiStream {
     }
 }
 
-impl AsyncWrite for DpiStream {
+impl AsyncWrite for BuiltinDpiStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -244,8 +306,18 @@ impl AsyncWrite for DpiStream {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
         }
+        if buf.is_empty() { return Poll::Ready(Ok(0)); }
         if let Some(sni) = this.split_sni.take() {
-            if let Some(parts) = split_tls_record(buf, &sni) {
+            let parts = if this.mode >= 2 {
+                Some(multi_split(buf, &sni))
+            } else if buf.starts_with(b"GET ") {
+                let (cut, split) = split_http_request(buf);
+                (split && cut > 0 && cut < buf.len())
+                    .then(|| vec![buf[..cut].to_vec(), buf[cut..].to_vec()])
+            } else {
+                split_tls_record(buf, &sni)
+            };
+            if let Some(parts) = parts {
                 for part in parts {
                     this.queue.push_back((part, 0));
                 }
@@ -367,12 +439,12 @@ impl From<std::io::Error> for WsError {
 
 enum WsReader {
     Tls(BufReader<tokio::io::ReadHalf<TlsStream<DpiStream>>>),
-    Plain(BufReader<tokio::io::ReadHalf<TcpStream>>),
+    Plain(BufReader<tokio::io::ReadHalf<BuiltinDpiStream>>),
 }
 
 enum WsWriter {
     Tls(tokio::io::WriteHalf<TlsStream<DpiStream>>),
-    Plain(tokio::io::WriteHalf<TcpStream>),
+    Plain(tokio::io::WriteHalf<BuiltinDpiStream>),
 }
 
 pub struct RawWebSocket {
@@ -874,12 +946,11 @@ async fn handshake_tls(
 }
 
 async fn handshake_plain(
-    read_half: tokio::io::ReadHalf<TcpStream>,
-    mut write_half: tokio::io::WriteHalf<TcpStream>,
+    read_half: tokio::io::ReadHalf<BuiltinDpiStream>,
+    mut write_half: tokio::io::WriteHalf<BuiltinDpiStream>,
     domain: &str,
     path: &str,
     timeout: Duration,
-    split: bool,
 ) -> Result<RawWebSocket, WsError> {
     let mut ws_key_bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut ws_key_bytes);
@@ -888,18 +959,8 @@ async fn handshake_plain(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n",
         path, domain, ws_key
     );
-    let bytes = req.as_bytes();
-    let (cut, do_split) = if split { split_http_request(bytes) } else { (0, false) };
     let write = async {
-        if do_split && cut > 0 && cut < bytes.len() {
-            // Два отдельных сегмента (TCP_NODELAY): Host не попадает в первый целиком.
-            write_half.write_all(&bytes[..cut]).await?;
-            write_half.flush().await?;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            write_half.write_all(&bytes[cut..]).await?;
-        } else {
-            write_half.write_all(bytes).await?;
-        }
+        write_half.write_all(req.as_bytes()).await?;
         write_half.flush().await
     };
     match tokio::time::timeout(timeout, write).await {
@@ -1035,13 +1096,40 @@ pub async fn ws_connect_explicit(
     secure: bool,
     dpi_split: bool,
 ) -> Result<RawWebSocket, WsError> {
+    ws_connect_transport(dial_addr, domain, path, timeout, sni, secure, if dpi_split { 1 } else { 0 }).await
+}
+
+async fn ws_connect_transport(
+    dial_addr: &str, domain: &str, path: &str, timeout: Duration,
+    sni: Option<&str>, secure: bool, mode: i32,
+) -> Result<RawWebSocket, WsError> {
     if MOBILE_NETWORK.load(Ordering::Relaxed) {
         let budget = timeout.min(MOBILE_DIAL_TIMEOUT);
         return tokio::time::timeout(
-            budget, ws_connect_inner(dial_addr, domain, path, budget, sni, secure, dpi_split)
+            budget, ws_connect_inner(dial_addr, domain, path, budget, sni, secure, mode)
         ).await.unwrap_or(Err(WsError::Timeout));
     }
-    ws_connect_inner(dial_addr, domain, path, timeout, sni, secure, dpi_split).await
+    ws_connect_inner(dial_addr, domain, path, timeout, sni, secure, mode).await
+}
+
+/// A fresh direct WebSocket trial, trying 443 then 80 with independent bounds.
+/// No global flags are mutated; HTTP 101 alone is not proof of media delivery.
+pub async fn ws_connect_builtin_any(
+    dial_addr: &str, domain: &str, path: &str, per_port: Duration, mode: i32,
+) -> Result<RawWebSocket, WsError> {
+    if !matches!(mode, 2 | 3) { return Err(WsError::Other("invalid builtin transport".into())); }
+    let mut last = WsError::Timeout;
+    for secure in [true, false] {
+        let result = tokio::time::timeout(per_port,
+            ws_connect_transport(dial_addr, domain, path, per_port, None, secure, mode)
+        ).await.unwrap_or(Err(WsError::Timeout));
+        match result {
+            Ok(ws) => return Ok(ws),
+            Err(e) if is_http_status_error(&e, 429) => return Err(e),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 /// Подключение для CF-прокси / CF-worker: явный режим (443 TLS или 80) и,
@@ -1160,7 +1248,7 @@ async fn ws_connect_inner(
     timeout: Duration,
     sni: Option<&str>,
     secure: bool,
-    dpi: bool,
+    dpi: i32,
 ) -> Result<RawWebSocket, WsError> {
     if dial_addr.is_empty() {
         return Err(WsError::Other("empty dial address".to_string()));
@@ -1189,9 +1277,10 @@ async fn ws_connect_inner(
     set_sock_opts(&raw_conn);
 
     if !secure {
+        let raw_conn = BuiltinDpiStream::with_mode(raw_conn, Some(domain), dpi);
         let (read_half, write_half) = tokio::io::split(raw_conn);
         let started = std::time::Instant::now();
-        let result = handshake_plain(read_half, write_half, domain, path, timeout, dpi).await;
+        let result = handshake_plain(read_half, write_half, domain, path, timeout).await;
         ldebug!("RC3 DIAL id={} stage=ws result={} elapsed_ms={} ws_id={:?} error={:?}", dial_id, if result.is_ok() { "ok" } else { "error" }, started.elapsed().as_millis(), result.as_ref().ok().map(|w| w.diagnostic_id()), result.as_ref().err().map(error_class));
         return result;
     }
@@ -1205,7 +1294,7 @@ async fn ws_connect_inner(
     };
     let connector = TlsConnector::from(cfg);
     let sni_server = server_name(sni_name);
-    let raw_conn = DpiStream::new(raw_conn, if dpi { Some(sni_name) } else { None });
+    let raw_conn = BuiltinDpiStream::with_mode(raw_conn, Some(sni_name), dpi);
 
     let handshake_timeout = ws_handshake_timeout(timeout);
     let started = std::time::Instant::now();

@@ -228,7 +228,7 @@ impl WsPool {
         domains: Vec<String>,
     ) {
         // Selected upstream sessions never use speculative direct sockets.
-        if upstream_for(slot.is_media != 0).is_some() { return; }
+        if upstream_for(slot.is_media != 0).is_some() || builtin_direct_mode().is_some() { return; }
         // A confirmed TCP/WS network timeout for this target has already
         // caused a remote cooldown. Do not spend background slots probing
         // the same unavailable path while client sessions need capacity.
@@ -295,6 +295,7 @@ impl WsPool {
         for _ in 0..planned {
             if self.cancel_token.is_cancelled()
                 || upstream_for(slot.is_media != 0).is_some()
+                || builtin_direct_mode().is_some()
                 || generation != self.generation.load(Ordering::SeqCst)
             {
                 break;
@@ -1637,10 +1638,14 @@ where
 {
     let m_tag = if is_media { " media" } else { "" };
     let fallback_dst = resolve_fallback_target(dc, is_media, is_test);
-    let skip_cf = media_skips_cf(is_media);
+    let skip_cf = media_skips_cf(is_media) && BUILTIN_DPI_PREFERENCE.load(Ordering::Relaxed) != 3;
     let mut worker_domains = CF_WORKER_DOMAINS.read().clone();
-    let media_cf_requested = is_media && !skip_cf && !is_test
-        && (CFPROXY_ENABLED.load(Ordering::Relaxed) || !worker_domains.is_empty());
+    let personal_worker = personal_worker_configured();
+    if skip_cf {
+        worker_domains.retain(|d| personal_worker && is_personal_worker(d));
+    }
+    let media_cf_requested = is_media && !is_test
+        && ((!skip_cf && CFPROXY_ENABLED.load(Ordering::Relaxed)) || !worker_domains.is_empty());
     // Own a FIFO global permit for all media setup attempts and the whole
     // CF/Worker relay. A saturated queue is not an upstream failure.
     let mut media_cf_permit = if media_cf_requested {
@@ -1666,10 +1671,10 @@ where
     let secure_port = if DISABLE_SECURE.load(Ordering::Relaxed) { 80 } else { 443 };
     // An explicitly selected CF strategy means the CF proxy, not the
     // worker path. Preserve the worker-first behavior in automatic mode.
-    let use_worker = !(FORCE_CF_REGULAR.load(Ordering::Relaxed) && !is_media)
-        && !(MANUAL_DIRECT_SELECTED.load(Ordering::Relaxed) && !is_media)
+    let use_worker = (personal_worker || (!(FORCE_CF_REGULAR.load(Ordering::Relaxed) && !is_media)
+        && !(MANUAL_DIRECT_SELECTED.load(Ordering::Relaxed) && !is_media)))
         && !worker_domains.is_empty() && !fallback_dst.is_empty()
-        && !is_test && !skip_cf && media_cf_allowed;
+        && !is_test && (!skip_cf || personal_worker) && media_cf_allowed;
     if skip_cf
         && !is_test
         && (CFPROXY_ENABLED.load(Ordering::Relaxed) || !worker_domains.is_empty())
@@ -1696,7 +1701,8 @@ where
         } else {
             let query = format!("dst={}&dc={}", fallback_dst, dc);
             let path = format!("/apiws?{}", query);
-            let candidates = pools.cf_worker.available_domains(worker_domains.clone()).await;
+            let mut candidates = pools.cf_worker.available_domains(worker_domains.clone()).await;
+            candidates.sort_by_key(|d| !is_personal_worker(d));
             linfo!(
                 "[{}] DC{}{} -> trying CF worker ({} domain(s)) for {}",
                 label, dc, m_tag, candidates.len(), fallback_dst
@@ -2118,61 +2124,111 @@ async fn serve_core<R, W>(
     let now = now_monotonic();
     let ws_path = ws_path_for(is_test_dc);
 
-    // Select the explicit upstream before any direct pool, cooldown, CF
-    // or strategy logic. Selected sessions fail closed if SOCKS5 fails.
+    // Explicit upstream is tried before CF or direct paths. Only continue
+    // to another route before consuming client payload; never replay a relay.
     if let Some(upstream) = upstream_for(is_media) {
         let dst = resolve_fallback_target(dc, is_media, is_test_dc);
-        if dst.is_empty() {
-            lwarn!("ARCH SOCKS5 event=unsupported_dc dc={} media={}", dc, is_media);
-            return;
-        }
-
-        // Bound concurrent handshakes, not established media transfers.
         static DIALS: once_cell::sync::Lazy<tokio::sync::Semaphore> =
             once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(8));
         let admission = tokio::select! {
             _ = cancel_token.cancelled() => return,
-            result = tokio::time::timeout(Duration::from_secs(5), DIALS.acquire()) => result,
-        };
-        let Ok(Ok(lane)) = admission else {
-            ldebug!("ARCH SOCKS5 event=queue_timeout dc={} media={}", dc, is_media);
-            return;
+            result = tokio::time::timeout(Duration::from_millis(500), DIALS.acquire()) => result,
         };
         let mut selected = None;
-        for port in TCP_FALLBACK_PORTS {
-            let result = tokio::select! {
-                _ = cancel_token.cancelled() => return,
-                result = tokio::time::timeout(
-                    Duration::from_secs(6),
-                    connect_upstream_socks5(&upstream, &dst, port)
-                ) => result,
-            };
-            match result {
-                Ok(Ok(stream)) => { selected = Some((stream, port)); break; }
-                Ok(Err(err)) => {
-                    // Errors are fixed protocol messages or OS errors; never
-                    // include the SOCKS address or authentication fields.
-                    lwarn!("ARCH SOCKS5 event=connect_failed dc={} media={} port={} kind={:?}", dc, is_media, port, err.kind());
-                    if err.kind() == std::io::ErrorKind::PermissionDenied { break; }
+        if let Ok(Ok(lane)) = admission {
+            if !dst.is_empty() {
+                let result = tokio::select! {
+                    _ = cancel_token.cancelled() => return,
+                    result = tokio::time::timeout(MOBILE_DIAL_TIMEOUT, connect_upstream_socks5(&upstream, &dst, 443)) => result,
+                };
+                match result {
+                    Ok(Ok(stream)) => selected = Some(stream),
+                    Ok(Err(err)) => lwarn!("ARCH SOCKS5 event=connect_failed dc={} media={} kind={:?}", dc, is_media, err.kind()),
+                    Err(_) => lwarn!("ARCH SOCKS5 event=timeout dc={} media={}", dc, is_media),
                 }
-                Err(_) => lwarn!("ARCH SOCKS5 event=timeout dc={} media={} port={}", dc, is_media, port),
             }
+            drop(lane);
         }
-        drop(lane);
-        if let Some((mut remote, port)) = selected {
+        if let Some(mut remote) = selected {
             let sent = tokio::select! {
                 _ = cancel_token.cancelled() => return,
-                result = tokio::time::timeout(WS_WRITE_TIMEOUT, remote.write_all(&relay_init)) => result,
+                result = tokio::time::timeout(MOBILE_DIAL_TIMEOUT, remote.write_all(&relay_init)) => result,
             };
             if matches!(sent, Ok(Ok(()))) {
-                linfo!("ARCH SOCKS5 event=relay dc={} media={} port={}", dc, is_media, port);
+                linfo!("ARCH SOCKS5 event=relay dc={} media={}", dc, is_media);
                 STATS.connections_tcp_fallback.fetch_add(1, Ordering::Relaxed);
                 bridge_tcp(
                     conn_read, conn_write, remote,
                     clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor, cancel_token,
                 ).await;
+                return;
             }
         }
+        linfo!("ARCH SOCKS5 event=fallback dc={} media={}", dc, is_media);
+        let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
+        do_fallback(
+            pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
+            is_media, splitter_fb, &clt_decryptor, &clt_encryptor,
+            &tg_encryptor, &tg_decryptor, cancel_token,
+        ).await;
+        return;
+    }
+
+    // Builtin profiles use fresh direct sockets, including media-specific
+    // domains; never consume stale idle sockets left by another route.
+    if let Some(mode) = builtin_direct_mode() {
+        static DIALS: once_cell::sync::Lazy<tokio::sync::Semaphore> =
+            once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(8));
+        let admission = tokio::select! {
+            _ = cancel_token.cancelled() => return,
+            result = tokio::time::timeout(Duration::from_secs(2), DIALS.acquire()) => result,
+        };
+        let mut connected = None;
+        if let Ok(Ok(lane)) = admission {
+            let target = resolve_configured_target(dc, is_media)
+                .unwrap_or_else(|| resolve_fallback_target(dc, is_media, is_test_dc));
+            if let Some(domain) = ws_domains(dc, is_media).into_iter().next() {
+                let dial_addr = if target.is_empty() { domain.as_str() } else { target.as_str() };
+                let result = tokio::select! {
+                    _ = cancel_token.cancelled() => return,
+                    result = ws_connect_builtin_any(dial_addr, &domain, ws_path, MOBILE_DIAL_TIMEOUT, mode) => result,
+                };
+                match result {
+                    Ok(ws) => connected = Some(ws),
+                    Err(e) => ldebug!("ARCH BUILTIN_DPI event=connect_failed dc={} media={} mode={} error={}", dc, is_media, mode, e.compact()),
+                }
+            }
+            drop(lane);
+        }
+        if let Some(ws) = connected {
+            if ws.send(&relay_init).await.is_ok() {
+                linfo!("ARCH BUILTIN_DPI event=relay dc={} media={} mode={} secure={}", dc, is_media, mode, ws.secure);
+                let splitter = MsgSplitter::new(&relay_init, proto_int);
+                bridge_ws(conn_read, conn_write, ws, label, dc, is_media, splitter,
+                    clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor, cancel_token).await;
+                return;
+            }
+            ws.close().await;
+        }
+        let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
+        do_fallback(
+            pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
+            is_media, splitter_fb, &clt_decryptor, &clt_encryptor,
+            &tg_encryptor, &tg_decryptor, cancel_token,
+        ).await;
+        return;
+    }
+
+    // A configured personal Worker is preferred for both session types
+    // unless a direct builtin profile or explicit upstream is selected.
+    if !is_test_dc && (personal_worker_configured() ||
+        BUILTIN_DPI_PREFERENCE.load(Ordering::Relaxed) == 3) {
+        let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
+        do_fallback(
+            pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
+            is_media, splitter_fb, &clt_decryptor, &clt_encryptor,
+            &tg_encryptor, &tg_decryptor, cancel_token,
+        ).await;
         return;
     }
 

@@ -62,7 +62,7 @@ fun UpstreamSocks5Card(settingsStore: SettingsStore, isRunning: Boolean) {
                     visualTransformation = PasswordVisualTransformation(),
                     enabled = editable, singleLine = true, modifier = Modifier.fillMaxWidth()
                 )
-                Text("Используйте доверенный SOCKS5-сервер. SOCKS5 сам по себе не шифрует соединение или пароль; настройки хранятся локально. При недоступности выбранного сервера соответствующие сессии не переходят на прямой маршрут.",
+                Text("Используйте доверенный SOCKS5-сервер. SOCKS5 сам по себе не шифрует соединение или пароль; настройки хранятся локально. При недоступности SOCKS5 новые сессии могут перейти на Cloudflare или прямой маршрут. Не используйте этот режим, если требуется строгое проксирование.",
                     style = MaterialTheme.typography.bodySmall)
             }
             if (isRunning) Text("Остановите прокси для изменения маршрута.", style = MaterialTheme.typography.bodySmall)

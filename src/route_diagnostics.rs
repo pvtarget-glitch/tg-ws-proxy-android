@@ -3,7 +3,7 @@
 //! No route preferences, cool-downs, or proxy settings are changed.
 use crate::config::{CFPROXY, CFPROXY_ENABLED, DC_OPT, WS_PATH};
 use crate::proxy::{resolve_configured_target, resolve_fallback_target, ws_domains};
-use crate::ws::{ws_connect_cf, ws_connect_once_full};
+use crate::ws::{ws_connect_builtin_any, ws_connect_cf, ws_connect_once_full};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ struct Probe {
     dial_ip: String,
     secure: bool,
     cloudflare: bool,
+    builtin_mode: i32,
 }
 
 #[derive(Serialize)]
@@ -40,6 +41,7 @@ fn direct_probe(dc: i32, media: bool, id: &'static str) -> Probe {
         dial_ip: target,
         secure: true,
         cloudflare: false,
+        builtin_mode: 0,
     }
 }
 
@@ -60,13 +62,16 @@ async fn probe_one(p: Probe) -> Outcome {
         return Outcome { id: p.id, ok: false, elapsed_ms: 0, detail: "not_configured".into() };
     }
     let attempt = async {
-        if p.cloudflare {
+        if p.builtin_mode != 0 {
+            ws_connect_builtin_any(&p.dial_ip, &p.host, WS_PATH, PROBE_TIMEOUT, p.builtin_mode).await
+        } else if p.cloudflare {
             ws_connect_cf(&p.dial_ip, &p.host, WS_PATH, PROBE_TIMEOUT, p.secure).await
         } else {
             ws_connect_once_full(&p.dial_ip, &p.host, WS_PATH, PROBE_TIMEOUT, None, true).await
         }
     };
-    let result = tokio::time::timeout(PROBE_TIMEOUT, attempt).await;
+    let budget = if p.builtin_mode != 0 { PROBE_TIMEOUT * 2 } else { PROBE_TIMEOUT };
+    let result = tokio::time::timeout(budget, attempt).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let (ok, detail) = match result {
         Ok(Ok(ws)) => {
@@ -126,10 +131,15 @@ pub async fn run_route_diagnostics() -> String {
         direct_probe(2, true, "direct_dc2_media_wss"),
         direct_probe(4, true, "direct_dc4_media_wss"),
     ];
+    for (id, mode) in [("direct_dpi_multisplit", 2), ("direct_dpi_oob", 3)] {
+        let mut p = direct_probe(2, false, id);
+        p.builtin_mode = mode;
+        probes.push(p);
+    }
     if let Some(domain) = choose_cf_domain() {
         for (id, secure) in [("cf_ws_80", false), ("cf_wss_443", true)] {
             probes.push(Probe {
-                id, host: format!("kws2.{}", domain), dial_ip: format!("kws2.{}", domain), secure, cloudflare: true
+                id, host: format!("kws2.{}", domain), dial_ip: format!("kws2.{}", domain), secure, cloudflare: true, builtin_mode: 0
             });
         }
     }
