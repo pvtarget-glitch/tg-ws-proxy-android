@@ -195,7 +195,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                         .heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("Проверены варианты подключения и ответ WebSocket PONG.",
+                    Text("Проверено WebSocket-рукопожатие HTTP 101.",
                         style = MaterialTheme.typography.bodySmall)
                     Text("Результат не подтверждает передачу MTProto или загрузку медиа.",
                         style = MaterialTheme.typography.bodySmall,
@@ -481,7 +481,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                             val mobileLabel = when {
                                 mobileStrategyStatus == "monitoring" -> "LTE: наблюдение за ошибками и загрузкой"
                                 mobileStrategyStatus == "probing" -> "LTE: проверяем альтернативные маршруты"
-                                mobileStrategyStatus.startsWith("selected:") -> "LTE: выбран ${mobileStrategyStatus.substringAfter(':')} (PONG)"
+                                mobileStrategyStatus.startsWith("selected:") -> "LTE: выбран ${mobileStrategyStatus.substringAfter(':')} (HTTP 101)"
                                 mobileStrategyStatus.startsWith("manual:") -> "Ручной режим: ${mobileStrategyStatus.substringAfter(':')}"
                                 mobileStrategyStatus == "manual_profile" -> "Ручная стратегия активна"
                                 mobileStrategyStatus == "no_candidate" -> "LTE: альтернативный маршрут не подтверждён"

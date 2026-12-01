@@ -55,7 +55,7 @@ object NativeProxy {
         return try { ptr.getString(0) } finally { ProxyLibrary.INSTANCE.FreeString(ptr) }
     }
 
-    /** Six independent WebSocket-PONG checks; never auto-applies the winner. */
+    /** Six independent HTTP upgrade checks; never auto-applies the winner. */
     fun autoDetectStrategy(): String? {
         val ptr = ProxyLibrary.INSTANCE.AutoDetectStrategy() ?: return null
         return try { ptr.getString(0) } finally { ProxyLibrary.INSTANCE.FreeString(ptr) }

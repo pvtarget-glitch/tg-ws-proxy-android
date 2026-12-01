@@ -94,7 +94,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.5.5-mobile-rc1");
+    linfo!("Rust diagnostics build: 1.2.5.5-mobile-rc2");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -219,31 +219,35 @@ pub extern "C" fn StopProxy() -> c_int {
     0
 }
 
-/// Invalidate idle connections and cached failures when Android's default
-/// network changes. Existing active relays continue; they are not terminated.
-#[unsafe(no_mangle)]
-pub extern "C" fn NetworkChanged() -> c_int {
-    NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
-    let (pools, cancel) = {
-        let guard = state_cell().lock();
-        match guard.as_ref() {
-            Some(state) => (state.pools.clone(), state.cancel_tasks.clone()),
-            None => return -1,
-        }
-    };
+/// Invalidate network-scoped state synchronously before returning to Android.
+fn reset_network_failures() {
+    IP_FAIL_UNTIL.write().clear();
+    DC_FAIL_UNTIL.write().clear();
+    WS_BLACKLIST.write().clear();
+    proxy::reset_tcp_port_pref();
+    cfproxy::clear_doh_cache();
+    cfproxy::clear_cfproxy_429_cooldowns();
+    cf_routes::reset();
+    media_cf::MEDIA_CF_GATE.reset();
+}
+
+fn refresh_idle_pools(pools: Arc<ProxyPools>, cancel: CancellationToken) {
     runtime().spawn(async move {
         if cancel.is_cancelled() { return; }
-        linfo!("ARCH NETWORK event=native_change action=invalidate_idle");
-        IP_FAIL_UNTIL.write().clear();
-        DC_FAIL_UNTIL.write().clear();
-        WS_BLACKLIST.write().clear();
-        proxy::reset_tcp_port_pref();
-        cfproxy::clear_doh_cache();
-        media_cf::MEDIA_CF_GATE.reset();
         pools.ws.network_changed().await;
         pools.cf_worker.close_all().await;
-        linfo!("ARCH NETWORK event=native_change result=ok active_sessions=preserved");
+        linfo!("ARCH NETWORK event=idle_refresh result=ok active_sessions=preserved");
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn NetworkChanged() -> c_int {
+    let guard = state_cell().lock();
+    NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let Some(state) = guard.as_ref() else { return -1; };
+    reset_network_failures();
+    linfo!("ARCH NETWORK event=native_change action=clear_failures_sync");
+    refresh_idle_pools(state.pools.clone(), state.cancel_tasks.clone());
     0
 }
 
@@ -256,7 +260,7 @@ pub extern "C" fn ProbeRoutesJSON() -> *mut c_char {
 }
 
 /// User-initiated test of six transport strategies. This never changes the
-/// active transport or attempts to infer media delivery from WebSocket PONG.
+/// active transport or attempts to infer media delivery from an HTTP upgrade.
 #[unsafe(no_mangle)]
 pub extern "C" fn AutoDetectStrategy() -> *mut c_char {
     if state_cell().lock().is_none() {
@@ -276,9 +280,9 @@ pub unsafe extern "C" fn ApplyStrategy(c_id: *const c_char) -> c_int {
     let id = cstr_to_string(c_id);
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     if !strategy_benchmark::apply_strategy(&id) { return 0; }
-    drop(guard);
-    // Drain idle sockets and clear network-scoped failures for the new mode.
-    let _ = NetworkChanged();
+    if let Some(state) = guard.as_ref() {
+        refresh_idle_pools(state.pools.clone(), state.cancel_tasks.clone());
+    }
     1
 }
 
@@ -289,6 +293,7 @@ pub extern "C" fn SetMobileNetwork(v: c_int) {
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     MOBILE_NETWORK.store(v != 0, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
+    reset_network_failures();
 }
 
 #[unsafe(no_mangle)]
@@ -320,8 +325,9 @@ pub extern "C" fn AutoSelectMobileStrategy() -> *mut c_char {
     if !strategy_benchmark::mobile_auto_available() { return status("manual_profile"); }
     let Some(id) = strategy_benchmark::mobile_candidate(&report) else { return status("no_candidate"); };
     if !strategy_benchmark::apply_mobile_strategy(&id) { return status("no_candidate"); }
-    drop(state);
-    let _ = NetworkChanged();
+    if let Some(active) = state.as_ref() {
+        refresh_idle_pools(active.pools.clone(), active.cancel_tasks.clone());
+    }
     status(&format!("selected:{}", id))
 }
 

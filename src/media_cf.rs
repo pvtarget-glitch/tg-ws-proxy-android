@@ -14,12 +14,16 @@ pub const MEDIA_CF_COOLDOWN_MAX_SECS: f64 = 120.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateReject {
     Saturated,
-    Cooldown,
 }
 
 #[derive(Default)]
 struct Slot {
     active: usize,
+    routes: HashMap<String, RouteHealth>,
+}
+
+#[derive(Default)]
+struct RouteHealth {
     consecutive_failures: u32,
     cooldown_until: f64,
 }
@@ -57,12 +61,9 @@ pub fn cooldown_seconds(failures: u32) -> f64 {
 }
 
 impl MediaCfGate {
-    pub fn acquire(&self, dc: i32, now: f64) -> Result<MediaCfPermit<'_>, (GateReject, u64)> {
+    pub fn acquire(&self, dc: i32, _now: f64) -> Result<MediaCfPermit<'_>, (GateReject, u64)> {
         let mut states = self.slots.lock();
         let slot = states.entry(dc).or_default();
-        if now < slot.cooldown_until {
-            return Err((GateReject::Cooldown, ((slot.cooldown_until - now) * 1000.0) as u64));
-        }
         let limit = if crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) { 1 } else { MEDIA_CF_CONCURRENT_PER_DC };
         if slot.active >= limit {
             return Err((GateReject::Saturated, 0));
@@ -72,8 +73,13 @@ impl MediaCfGate {
             gate: self,
             dc,
             generation: self.generation.load(Ordering::SeqCst),
-            completed: false,
         })
+    }
+
+    pub fn route_available(&self, dc: i32, route: &str, now: f64) -> bool {
+        self.slots.lock().get(&dc)
+            .and_then(|s| s.routes.get(route))
+            .map_or(true, |r| now >= r.cooldown_until)
     }
 
     pub fn reset(&self) {
@@ -87,19 +93,17 @@ pub struct MediaCfPermit<'a> {
     gate: &'a MediaCfGate,
     dc: i32,
     generation: u64,
-    completed: bool,
 }
 
 impl MediaCfPermit<'_> {
-    /// Returns the new cooldown, in seconds. Success clears prior failures.
-    pub fn finish(&mut self, now: f64, failed: bool) -> f64 {
-        if self.completed { return 0.0; }
-        self.completed = true;
+    /// A failed payload exchange penalizes only this domain and transport.
+    /// The permit still owns the DC concurrency slot until the relay ends.
+    pub fn record_route(&self, route: &str, now: f64, failed: bool) -> f64 {
         let mut slots = self.gate.slots.lock();
         if self.generation != self.gate.generation.load(Ordering::SeqCst) {
             return 0.0;
         }
-        let state = slots.entry(self.dc).or_default();
+        let state = slots.entry(self.dc).or_default().routes.entry(route.to_owned()).or_default();
         if failed {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             let cooldown = cooldown_seconds(state.consecutive_failures);
@@ -163,24 +167,27 @@ mod tests {
     #[test]
     fn failure_cools_off_new_attempts_and_reset_clears_gate() {
         let gate = MediaCfGate::default();
-        let mut permit = gate.acquire(2, 10.0).unwrap();
-        assert_eq!(permit.finish(11.0, true), 30.0);
+        let permit = gate.acquire(2, 10.0).unwrap();
+        assert_eq!(permit.record_route("cf:a.example", 11.0, true), 30.0);
         drop(permit);
-        assert!(matches!(gate.acquire(2, 15.0), Err((GateReject::Cooldown, _))));
-        gate.reset();
+        assert!(!gate.route_available(2, "cf:a.example", 15.0));
+        assert!(gate.route_available(2, "cf:b.example", 15.0));
+        assert!(gate.route_available(2, "worker:a.example", 15.0));
         assert!(gate.acquire(2, 15.0).is_ok());
+        gate.reset();
+        assert!(gate.route_available(2, "cf:a.example", 15.0));
     }
 
     #[test]
     fn successful_attempt_resets_failure_history() {
         let gate = MediaCfGate::default();
-        let mut p = gate.acquire(2, 0.0).unwrap();
-        p.finish(1.0, true);
+        let p = gate.acquire(2, 0.0).unwrap();
+        p.record_route("cf:a.example", 1.0, true);
         drop(p);
-        let mut good = gate.acquire(2, 32.0).unwrap();
-        good.finish(33.0, false);
+        let good = gate.acquire(2, 32.0).unwrap();
+        good.record_route("cf:a.example", 33.0, false);
         drop(good);
-        let mut bad = gate.acquire(2, 34.0).unwrap();
-        assert_eq!(bad.finish(35.0, true), 30.0);
+        let bad = gate.acquire(2, 34.0).unwrap();
+        assert_eq!(bad.record_route("cf:a.example", 35.0, true), 30.0);
     }
 }

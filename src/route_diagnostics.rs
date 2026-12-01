@@ -67,6 +67,7 @@ async fn probe_one(p: Probe) -> Outcome {
         }
     };
     let result = tokio::time::timeout(PROBE_TIMEOUT, attempt).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     let (ok, detail) = match result {
         Ok(Ok(ws)) => {
             let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
@@ -78,7 +79,7 @@ async fn probe_one(p: Probe) -> Outcome {
     Outcome {
         id: p.id,
         ok,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms,
         detail,
     }
 }

@@ -1,5 +1,5 @@
-//! On-demand strategy benchmark. A websocket PONG proves frame exchange,
-//! not that Telegram MTProto is authenticated or media downloads work.
+//! On-demand WebSocket reachability benchmark. HTTP 101 confirms only
+//! the upgrade, not Telegram MTProto authentication or media delivery.
 //! Independent options: never mutate global network flags during probes.
 use crate::config::*;
 use crate::proxy::{resolve_configured_target, resolve_fallback_target, ws_domains};
@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 const DIAL_TIMEOUT: Duration = MOBILE_DIAL_TIMEOUT;
-const PONG_TIMEOUT: Duration = Duration::from_millis(900);
 const PROBE_CONCURRENCY: usize = 2;
 
 #[derive(Clone, Debug)]
@@ -50,9 +49,11 @@ pub struct BenchmarkReport {
 }
 
 fn cf_domain() -> Option<String> {
+    let preferred = crate::balancer::BALANCER.read().get_domains_for_dc(2).into_iter().next();
     let conf = CFPROXY.read();
     let (users, _) = crate::cf_routes::split_user_domains(&conf.user_domain);
-    users.into_iter().next()
+    preferred.filter(|domain| conf.domains.contains(domain))
+        .or_else(|| users.into_iter().next())
         .or_else(|| (!conf.active.is_empty()).then(|| conf.active.clone()))
         .or_else(|| conf.domains.first().cloned())
 }
@@ -126,25 +127,14 @@ async fn probe(c: Candidate) -> StrategyResult {
             status: "failed", detail: err.compact(),
         },
         Ok(ws) => {
-            let pong = ws.probe_ping_pong(PONG_TIMEOUT).await;
+            // Some Telegram relay endpoints wait for MTProto initialization
+            // and never answer an unsolicited PING. Do not mark a 101 as failed.
             let latency_ms = began.elapsed().as_millis() as u64;
             let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
-            match pong {
-                Ok(true) => StrategyResult {
-                    id: c.id, name: c.name, ok: true, handshake: true,
-                    latency_ms, status: "pong",
-                    detail: "WebSocket ping/pong verified; MTProto not tested".into(),
-                },
-                Ok(false) => StrategyResult {
-                    id: c.id, name: c.name, ok: false, handshake: true,
-                    latency_ms, status: "handshake_only",
-                    detail: "Connected, but no WebSocket PONG received".into(),
-                },
-                Err(err) => StrategyResult {
-                    id: c.id, name: c.name, ok: false, handshake: true,
-                    latency_ms, status: "handshake_only",
-                    detail: err.compact(),
-                },
+            StrategyResult {
+                id: c.id, name: c.name, ok: true, handshake: true,
+                latency_ms, status: "handshake_only",
+                detail: "HTTP 101; MTProto and media not verified".into(),
             }
         }
     }
@@ -178,12 +168,12 @@ pub async fn benchmark() -> String {
     // Keep successful routes at the top without claiming media is verified.
     results.sort_by(|a, b| b.ok.cmp(&a.ok)
         .then_with(|| a.latency_ms.cmp(&b.latency_ms)));
-    linfo!("ARCH STRATEGY event=benchmark_complete pong_ok={} total={} recommended={}",
+    linfo!("ARCH STRATEGY event=benchmark_complete handshake_ok={} total={} recommended={}",
         results.iter().filter(|r| r.ok).count(), results.len(),
         if recommended_id.is_empty() { "none" } else { &recommended_id });
     serde_json::to_string(&BenchmarkReport {
         schema: "tgwsproxy.strategy_benchmark.v1",
-        scope: "websocket_ping_pong_only",
+        scope: "websocket_handshake_only",
         recommended_id,
         applied_id: ACTIVE_STRATEGY_ID.read().clone(),
         full_media_download_verified: false,
@@ -279,9 +269,10 @@ pub fn mobile_candidate(report: &str) -> Option<String> {
         if row.get("ok")?.as_bool()? != true { return None; }
         let id = row.get("id")?.as_str()?;
         let p = profile(id)?;
-        if id == current || (p.force_cf && !cf_enabled) { return None; }
+        if p.force_cf && !cf_enabled { return None; }
         Some((row.get("latency_ms")?.as_u64()?, id))
-    }).min_by_key(|(latency, _)| *latency).map(|(_, id)| id.to_owned())
+    }).min_by_key(|(latency, _)| *latency)
+        .and_then(|(_, id)| (id != current).then(|| id.to_owned()))
 }
 
 pub fn apply_mobile_strategy(id: &str) -> bool {
@@ -309,7 +300,7 @@ pub fn apply_mobile_strategy(id: &str) -> bool {
     DC_FAIL_UNTIL.write().clear();
     crate::cfproxy::clear_cfproxy_429_cooldowns();
     crate::cf_routes::reset();
-    linfo!("ARCH STRATEGY event=mobile_auto_apply id={} scope=websocket_pong_only", id);
+    linfo!("ARCH STRATEGY event=mobile_auto_apply id={} scope=websocket_handshake_only", id);
     true
 }
 
@@ -332,8 +323,8 @@ mod tests {
     fn no_response_does_not_invent_a_winner() {
         let results = vec![StrategyResult {
             id: "direct_wss_443", name: "Direct",
-            ok: false, handshake: true, latency_ms: 12,
-            status: "handshake_only", detail: "".into()
+            ok: false, handshake: false, latency_ms: 12,
+            status: "failed", detail: "".into()
         }];
         assert!(best_id(&results).is_empty());
     }

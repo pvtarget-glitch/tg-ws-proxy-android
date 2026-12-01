@@ -1565,6 +1565,7 @@ async fn cfproxy_acquire_ws(
         .map(|d| crate::cfproxy::cf_domain_key(d))
         .filter(|d| !d.is_empty())
         .filter(|d| cfproxy_429_cooldown_remaining(d) == Duration::ZERO)
+        .filter(|d| !is_media || MEDIA_CF_GATE.route_available(dc, &format!("cf:{}", d), now_monotonic()))
         .map(|d| crate::cf_routes::Target { host: format!("kws{}.{}", dc, d), key: d })
         .collect();
     if targets.is_empty() {
@@ -1575,10 +1576,10 @@ async fn cfproxy_acquire_ws(
     ldebug!(" CF fallback DC{}{}: {} домен(ов)", dc, m_tag, targets.len());
     let what = format!("DC{}{} CF proxy", dc, m_tag);
     let (ws, target, _secure) =
-        crate::cf_routes::connect(&format!("cf:{}:{}", dc, ws_path), &targets, ws_path, crate::cf_routes::GROUP_CF, label, &what, false)
+        crate::cf_routes::connect(&format!("cf:{}:{}:{}", dc, is_media, ws_path), &targets, ws_path, crate::cf_routes::GROUP_CF, label, &what, false)
             .await?;
     clear_cfproxy_429_cooldown(&target.key);
-    if crate::balancer::BALANCER.write().update_domain_for_dc(dc, &target.key) {
+    if !is_media && crate::balancer::BALANCER.write().update_domain_for_dc(dc, &target.key) {
         linfo!(" CF домен для DC{} -> {}", dc, target.key);
     }
     Some((ws, target.key))
@@ -1601,7 +1602,7 @@ fn record_media_cf_outcome(
         let suspicious = suspicious_media_cf_end(
             outcome.elapsed, outcome.down_bytes, &outcome.close_reason
         );
-        let cooldown = p.finish(now_monotonic(), suspicious);
+        let cooldown = p.record_route(route, now_monotonic(), suspicious);
         if suspicious {
             STATS.cf_media_short_fail.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -1636,7 +1637,7 @@ where
     let m_tag = if is_media { " media" } else { "" };
     let fallback_dst = resolve_fallback_target(dc, is_media, is_test);
     let skip_cf = media_skips_cf(is_media);
-    let worker_domains = CF_WORKER_DOMAINS.read().clone();
+    let mut worker_domains = CF_WORKER_DOMAINS.read().clone();
     let media_cf_requested = is_media && !skip_cf && !is_test
         && (CFPROXY_ENABLED.load(Ordering::Relaxed) || !worker_domains.is_empty());
     // Own one permit for the whole CF media trial (including the relay).
@@ -1646,7 +1647,8 @@ where
         match MEDIA_CF_GATE.acquire(dc, now_monotonic()) {
             Ok(permit) => {
                 STATS.cf_media_started.fetch_add(1, Ordering::Relaxed);
-                linfo!("ARCH MEDIA_CF event=trial_start dc={} max_per_dc=2", dc);
+                linfo!("ARCH MEDIA_CF event=trial_start dc={} max_per_dc={}", dc,
+                    if MOBILE_NETWORK.load(Ordering::Relaxed) { 1 } else { crate::media_cf::MEDIA_CF_CONCURRENT_PER_DC });
                 Some(permit)
             }
             Err((reason, retry_ms)) => {
@@ -1659,6 +1661,9 @@ where
     } else {
         None
     };
+    if is_media {
+        worker_domains.retain(|d| MEDIA_CF_GATE.route_available(dc, &format!("worker:{}", d), now_monotonic()));
+    }
     let media_cf_allowed = !media_cf_requested || media_cf_permit.is_some();
     let use_cf = CFPROXY_ENABLED.load(Ordering::Relaxed) && !is_test && !skip_cf && media_cf_allowed;
     let ws_path = ws_path_for(is_test);
@@ -1681,16 +1686,17 @@ where
 
     // Шаг 1: worker-ws (без halves) — порт _cfproxy_worker_fallback.
     if use_worker {
-        let pooled = pools
-            .cf_worker
-            .get(dc, fallback_dst.clone(), worker_domains.clone())
-            .await;
+        // A media relay uses a fresh Worker socket: the regular pool is keyed
+        // by DC, not by media payload outcome or destination.
+        let pooled = if is_media { None } else {
+            pools.cf_worker.get(dc, fallback_dst.clone(), worker_domains.clone()).await
+        };
         let worker_ws = if let Some((ws, worker_domain)) = pooled {
             linfo!(
                 "[{}] DC{}{} -> CF worker pool hit via {} for {}",
                 label, dc, m_tag, worker_domain, fallback_dst
             );
-            Some(ws)
+            Some((ws, worker_domain))
         } else {
             let query = format!("dst={}&dc={}", fallback_dst, dc);
             let path = format!("/apiws?{}", query);
@@ -1705,7 +1711,7 @@ where
                 .collect();
             let what = format!("DC{}{} CF worker", dc, m_tag);
             crate::cf_routes::connect(
-                &format!("worker:{}", path),
+                &format!("worker:{}:{}", is_media, path),
                 &targets,
                 &path,
                 crate::cf_routes::GROUP_WORKER,
@@ -1714,9 +1720,10 @@ where
                 false,
             )
             .await
-            .map(|(ws, _, _)| ws)
+            .map(|(ws, target, _)| (ws, target.key))
         };
-        if let Some(ws) = worker_ws {
+        if let Some((ws, worker_domain)) = worker_ws {
+            let route = format!("worker:{}", worker_domain);
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
             if ws.send(relay_init).await.is_ok() {
                 let outcome = bridge_ws(
@@ -1734,56 +1741,73 @@ where
                     cancel_token,
                 )
                 .await;
-                record_media_cf_outcome(&mut media_cf_permit, dc, "worker", &outcome);
+                record_media_cf_outcome(&mut media_cf_permit, dc, &route, &outcome);
                 return true;
             }
+            if let Some(p) = media_cf_permit.as_ref() {
+                p.record_route(&route, now_monotonic(), true);
+            }
             ws.close().await;
-            // send failed — падаем сквозь к CF/TCP на тех же halves.
+            // No client bytes have been consumed; continue to the next transport.
         }
     }
 
-    // Шаг 2: cf-ws (без halves).
+    // Try a second fresh CF candidate only if sending the initialization
+    // failed before the client relay started. Once bridge_ws consumes the
+    // stream, the Telegram client must retry; never replay encrypted data.
     if use_cf {
-        linfo!("[{}] DC{}{} -> trying CF proxy", label, dc, m_tag);
-        if let Some((ws, _chosen_domain)) =
-            cfproxy_acquire_ws(dc, is_media, ws_path, &label).await
-        {
+        let attempts = if is_media { 2 } else { 1 };
+        for _ in 0..attempts {
+            linfo!("[{}] DC{}{} -> trying CF proxy", label, dc, m_tag);
+            let Some((ws, chosen_domain)) = cfproxy_acquire_ws(dc, is_media, ws_path, &label).await else { break; };
+            let route = format!("cf:{}", chosen_domain);
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
-            linfo!(" DC{}{} подключен через CF", dc, m_tag);
-
+            linfo!(" DC{}{} подключен через CF {}", dc, m_tag, chosen_domain);
             if ws.send(relay_init).await.is_ok() {
                 let outcome = bridge_ws(
-                    conn_read,
-                    conn_write,
-                    ws,
-                    label,
-                    dc,
-                    is_media,
-                    splitter,
-                    clt_dec.clone_state(),
-                    clt_enc.clone_state(),
-                    tg_enc.clone_state(),
-                    tg_dec.clone_state(),
-                    cancel_token,
-                )
-                .await;
-                record_media_cf_outcome(&mut media_cf_permit, dc, "cf_proxy", &outcome);
+                    conn_read, conn_write, ws, label, dc, is_media, splitter,
+                    clt_dec.clone_state(), clt_enc.clone_state(),
+                    tg_enc.clone_state(), tg_dec.clone_state(), cancel_token,
+                ).await;
+                record_media_cf_outcome(&mut media_cf_permit, dc, &route, &outcome);
                 return true;
             }
+            if let Some(p) = media_cf_permit.as_ref() {
+                let cooldown = p.record_route(&route, now_monotonic(), true);
+                linfo!("ARCH MEDIA_CF event=init_failed dc={} route={} cooldown_secs={:.0}", dc, route, cooldown);
+            }
             ws.close().await;
-            // CF умер сразу после хендшейка — пробуем TCP на том же conn.
         }
-        // CF не дал ws — halves НЕ тронуты, идём в TCP fallback ниже.
     }
 
-    // An unsuccessful CF setup counts as one failed trial regardless of how
-    // many worker/proxy candidates were tested internally.
-    if let Some(p) = media_cf_permit.as_mut() {
-        let cooldown = p.finish(now_monotonic(), true);
+    if media_cf_permit.is_some() {
         STATS.cf_media_short_fail.fetch_add(1, Ordering::Relaxed);
-        linfo!("ARCH MEDIA_CF event=connect_failed dc={} cooldown_secs={:.0}", dc, cooldown);
+        linfo!("ARCH MEDIA_CF event=connect_failed dc={} scope=individual_routes", dc);
     }
-    drop(media_cf_permit); // Release DC media quota before TCP fallback.
+    drop(media_cf_permit);
+
+    // Do not repeatedly enter the same failed direct path during a mobile
+    // media retry. WS cooldown is a reachability heuristic, not proof that
+    // every TCP service at the address is unavailable. Respect existing
+    // cooldown expiry and retain direct fallback outside this situation.
+    if media_cf_requested && MOBILE_NETWORK.load(Ordering::Relaxed) {
+        let now = now_monotonic();
+        let configured = resolve_configured_target(dc, true);
+        let dc_key = DcKey::new(dc, true, is_test);
+        let ip_on_cooldown = {
+            let failures = IP_FAIL_UNTIL.read();
+            failures.get(&fallback_dst).is_some_and(|until| *until > now)
+                || configured.as_ref().and_then(|ip| failures.get(ip)).is_some_and(|until| *until > now)
+        };
+        let dc_on_cooldown = DC_FAIL_UNTIL.read().get(&dc_key).is_some_and(|until| *until > now);
+        let tcp_on_cooldown = TCP_FAIL_UNTIL.lock().get(&fallback_dst)
+            .is_some_and(|until| *until > std::time::Instant::now());
+        if ip_on_cooldown || dc_on_cooldown || tcp_on_cooldown {
+            linfo!("ARCH MEDIA_CF event=tcp_deferred dc={} ip_cooldown={} dc_cooldown={} tcp_cooldown={}",
+                dc, ip_on_cooldown, dc_on_cooldown, tcp_on_cooldown);
+            return false;
+        }
+    }
 
     // Шаг 3: tcp.
     if !fallback_dst.is_empty() {

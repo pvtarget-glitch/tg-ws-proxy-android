@@ -68,8 +68,13 @@ class ProxyService : Service() {
         healthErrors = errors
         healthDown = down
         if (failures < 3 || delivered >= 4096.0 || now - lastMobileProbeAt < 60_000L ||
-            mobileStrategyJob?.isActive == true || _mobileStrategyStatus.value.startsWith("manual:")) return
-        lastMobileProbeAt = now
+            networkRefreshJob?.isActive == true) return
+        launchMobileProbe("health", failures, delivered)
+    }
+
+    private fun launchMobileProbe(reason: String, failures: Long = 0L, delivered: Double = 0.0) {
+        if (mobileStrategyJob?.isActive == true || _mobileStrategyStatus.value.startsWith("manual:")) return
+        lastMobileProbeAt = android.os.SystemClock.elapsedRealtime()
         mobileStrategyJob = serviceScope.launch {
             if (!_isRunning.value || stopInProgress || !isCellularDefault()) return@launch
             _mobileStrategyStatus.value = "probing"
@@ -79,9 +84,9 @@ class ProxyService : Service() {
                     && !_mobileStrategyStatus.value.startsWith("manual:")) {
                     _mobileStrategyStatus.value = status
                 }
-                Log.i(TAG, "ARCH STRATEGY event=mobile_health_probe failures=$failures delivered=$delivered result=$status")
+                Log.i(TAG, "ARCH STRATEGY event=mobile_probe reason=$reason failures=$failures delivered=$delivered result=$status")
             } catch (e: Exception) {
-                if (!_mobileStrategyStatus.value.startsWith("manual:")) _mobileStrategyStatus.value = "probe_failed"
+                if (isActive && !_mobileStrategyStatus.value.startsWith("manual:")) _mobileStrategyStatus.value = "probe_failed"
                 Log.w(TAG, "ARCH STRATEGY event=mobile_probe_failed type=${e.javaClass.simpleName}")
             }
         }
@@ -117,10 +122,12 @@ class ProxyService : Service() {
 
     private fun scheduleNativeNetworkRefresh(reason: String) {
         if (!_isRunning.value || stopInProgress) return
-        // Multiple Android callbacks describe the same transition: coalesce.
+        // Invalidate the previous probe immediately. Reset native failures
+        // before debounce/selection rather than leaving old cooldowns active.
+        mobileStrategyJob?.cancel()
+        mobileStrategyJob = null
         networkRefreshJob?.cancel()
         networkRefreshJob = serviceScope.launch {
-            delay(800.milliseconds)
             if (!_isRunning.value || stopInProgress) return@launch
             try {
                 val cellular = isCellularDefault()
@@ -132,6 +139,11 @@ class ProxyService : Service() {
                 }
                 val result = NativeProxy.networkChanged()
                 Log.i("TgWsProxy", "ARCH NETWORK event=refresh reason=$reason native_result=$result")
+                delay(200.milliseconds)
+                if (result == 0 && isActive && cellular && isCellularDefault() &&
+                    _isRunning.value && !stopInProgress) {
+                    launchMobileProbe("network_change")
+                }
             } catch (e: Throwable) {
                 Log.w("TgWsProxy", "ARCH NETWORK event=refresh_failed type=${e.javaClass.simpleName}")
             }
