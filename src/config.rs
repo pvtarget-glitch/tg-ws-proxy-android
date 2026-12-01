@@ -8,6 +8,57 @@ use std::time::{Duration, Instant};
 // Constants & Configuration — портировано из proxy/utils.py + tg_ws_proxy.py
 // ---------------------------------------------------------------------------
 
+// Upstream is an explicit user-selected transport for Telegram relay sessions.
+// No credentials in Debug output, diagnostics, or logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UpstreamSocks5 {
+    pub host: String,
+    pub port: u16,
+    pub auth: Option<(String, String)>,
+    pub mode: i32,
+}
+
+pub static UPSTREAM_SOCKS5: Lazy<RwLock<Option<UpstreamSocks5>>> =
+    Lazy::new(|| RwLock::new(None));
+
+impl UpstreamSocks5 {
+    pub fn parse(addr: &str, mode: i32) -> Option<Self> {
+        if mode != 1 && mode != 2 { return None; }
+        let addr = addr.trim();
+        let addr = addr.strip_prefix("socks5://").unwrap_or(addr);
+        let (auth, endpoint) = match addr.rsplit_once('@') {
+            Some((userinfo, endpoint)) => {
+                let (user, pass) = userinfo.split_once(':')?;
+                if user.is_empty() || pass.is_empty() || user.len() > 255 || pass.len() > 255
+                    || user.contains('@') || user.chars().any(char::is_control)
+                    || pass.chars().any(char::is_control) { return None; }
+                (Some((user.to_owned(), pass.to_owned())), endpoint)
+            }
+            None => (None, addr),
+        };
+        let (host, port) = endpoint.rsplit_once(':')?;
+        let port = port.parse::<u16>().ok().filter(|p| *p != 0)?;
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        if host.is_empty() || host.len() > 253 ||
+            (host.parse::<std::net::IpAddr>().is_err()
+                && !host.split('.').all(|label| !label.is_empty() && label.len() <= 63
+                    && !label.starts_with('-') && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))) {
+            return None;
+        }
+        Some(Self { host: host.to_owned(), port, auth, mode })
+    }
+}
+
+pub fn upstream_mode() -> i32 {
+    UPSTREAM_SOCKS5.read().as_ref().map_or(0, |cfg| cfg.mode)
+}
+
+pub fn upstream_for(media: bool) -> Option<UpstreamSocks5> {
+    UPSTREAM_SOCKS5.read().as_ref()
+        .filter(|cfg| cfg.mode == 2 || (cfg.mode == 1 && media)).cloned()
+}
+
 pub const DEFAULT_PORT: u16 = 1443;
 pub const TCP_NODELAY: bool = true;
 pub static MOBILE_NETWORK: AtomicBool = AtomicBool::new(false);

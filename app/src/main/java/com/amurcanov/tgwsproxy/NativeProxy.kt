@@ -20,6 +20,7 @@ interface ProxyLibrary : Library {
     fun SetCfProxyConfig(enabled: Int, priority: Int, userDomain: String)
     fun SetCfMediaEnabled(enabled: Int)
     fun SetCfWorkerDomains(domains: String)
+    fun SetUpstreamSocks5(addr: String, mode: Int): Int
     fun SetFakeTlsDomain(domain: String)
     fun SetDisableSecure(v: Int)
     fun SetForceTestDc(v: Int)
@@ -89,6 +90,9 @@ object NativeProxy {
     fun setCfMediaEnabled(enabled: Boolean) {
         ProxyLibrary.INSTANCE.SetCfMediaEnabled(if (enabled) 1 else 0)
     }
+
+    fun setUpstreamSocks5(addr: String, mode: Int): Boolean =
+        ProxyLibrary.INSTANCE.SetUpstreamSocks5(addr, mode) == 1
 
     fun setCfWorkerDomains(domains: String) {
         ProxyLibrary.INSTANCE.SetCfWorkerDomains(domains)

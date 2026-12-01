@@ -227,6 +227,8 @@ impl WsPool {
         target_ip: String,
         domains: Vec<String>,
     ) {
+        // Selected upstream sessions never use speculative direct sockets.
+        if upstream_for(slot.is_media != 0).is_some() { return; }
         // A confirmed TCP/WS network timeout for this target has already
         // caused a remote cooldown. Do not spend background slots probing
         // the same unavailable path while client sessions need capacity.
@@ -292,6 +294,7 @@ impl WsPool {
         let mut attempted = 0;
         for _ in 0..planned {
             if self.cancel_token.is_cancelled()
+                || upstream_for(slot.is_media != 0).is_some()
                 || generation != self.generation.load(Ordering::SeqCst)
             {
                 break;
@@ -813,6 +816,7 @@ impl CfWorkerPool {
     }
 
     pub async fn warmup(self: &Arc<Self>, dc_opt_map: &HashMap<i32, String>) {
+        if upstream_mode() == 2 { return; }
         let worker_domains = CF_WORKER_DOMAINS.read().clone();
         if worker_domains.is_empty() {
             return;
@@ -2114,11 +2118,69 @@ async fn serve_core<R, W>(
     let now = now_monotonic();
     let ws_path = ws_path_for(is_test_dc);
 
+    // Select the explicit upstream before any direct pool, cooldown, CF
+    // or strategy logic. Selected sessions fail closed if SOCKS5 fails.
+    if let Some(upstream) = upstream_for(is_media) {
+        let dst = resolve_fallback_target(dc, is_media, is_test_dc);
+        if dst.is_empty() {
+            lwarn!("ARCH SOCKS5 event=unsupported_dc dc={} media={}", dc, is_media);
+            return;
+        }
+
+        // Bound concurrent handshakes, not established media transfers.
+        static DIALS: once_cell::sync::Lazy<tokio::sync::Semaphore> =
+            once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(8));
+        let admission = tokio::select! {
+            _ = cancel_token.cancelled() => return,
+            result = tokio::time::timeout(Duration::from_secs(5), DIALS.acquire()) => result,
+        };
+        let Ok(Ok(lane)) = admission else {
+            ldebug!("ARCH SOCKS5 event=queue_timeout dc={} media={}", dc, is_media);
+            return;
+        };
+        let mut selected = None;
+        for port in TCP_FALLBACK_PORTS {
+            let result = tokio::select! {
+                _ = cancel_token.cancelled() => return,
+                result = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    connect_upstream_socks5(&upstream, &dst, port)
+                ) => result,
+            };
+            match result {
+                Ok(Ok(stream)) => { selected = Some((stream, port)); break; }
+                Ok(Err(err)) => {
+                    // Errors are fixed protocol messages or OS errors; never
+                    // include the SOCKS address or authentication fields.
+                    lwarn!("ARCH SOCKS5 event=connect_failed dc={} media={} port={} kind={:?}", dc, is_media, port, err.kind());
+                    if err.kind() == std::io::ErrorKind::PermissionDenied { break; }
+                }
+                Err(_) => lwarn!("ARCH SOCKS5 event=timeout dc={} media={} port={}", dc, is_media, port),
+            }
+        }
+        drop(lane);
+        if let Some((mut remote, port)) = selected {
+            let sent = tokio::select! {
+                _ = cancel_token.cancelled() => return,
+                result = tokio::time::timeout(WS_WRITE_TIMEOUT, remote.write_all(&relay_init)) => result,
+            };
+            if matches!(sent, Ok(Ok(()))) {
+                linfo!("ARCH SOCKS5 event=relay dc={} media={} port={}", dc, is_media, port);
+                STATS.connections_tcp_fallback.fetch_add(1, Ordering::Relaxed);
+                bridge_tcp(
+                    conn_read, conn_write, remote,
+                    clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor, cancel_token,
+                ).await;
+            }
+        }
+        return;
+    }
+
     // Manual CF mode must actually route regular Telegram sessions through
     // CF, instead of merely setting CFPROXY_ENABLED while direct WS still wins.
     // Media remains on the original direct path unless Media CF is explicitly
     // enabled by the existing settings.
-    if FORCE_CF_REGULAR.load(Ordering::Relaxed)
+    if (FORCE_CF_REGULAR.load(Ordering::Relaxed) || upstream_mode() == 1)
         && CFPROXY_ENABLED.load(Ordering::Relaxed)
         && !is_media && !is_test_dc
     {

@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlin.time.Duration.Companion.milliseconds
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -53,6 +54,7 @@ class ProxyService : Service() {
     }
 
     private fun observeMobileHealth(raw: String) {
+        if (lastUpstreamMode != 0) return
         val now = android.os.SystemClock.elapsedRealtime()
         val errors = listOf("err=", "media_early_close=", "regular_early_close=", "cf_media_short_fail=")
             .sumOf { extractStat(raw, it).toLongOrNull() ?: 0L }
@@ -75,6 +77,7 @@ class ProxyService : Service() {
     }
 
     private fun launchMobileProbe(reason: String, failures: Long = 0L, delivered: Double = 0.0) {
+        if (lastUpstreamMode != 0) return
         if (mobileStrategyJob?.isActive == true || _mobileStrategyStatus.value.startsWith("manual:")) return
         lastMobileProbeAt = android.os.SystemClock.elapsedRealtime()
         mobileStrategyJob = serviceScope.launch {
@@ -234,6 +237,7 @@ class ProxyService : Service() {
     private var lastPort: Int = 1443
     private var lastIps: String = ""
     private var lastPoolSize: Int = 4
+    @Volatile private var lastUpstreamMode: Int = 0
     private var lastCfEnabled: Boolean = true
     private var lastCfMediaExperimental: Boolean = false
     private var lastCfPriority: Boolean = true
@@ -431,6 +435,16 @@ class ProxyService : Service() {
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
                 NativeProxy.setCfProxyConfig(cfEnabled, cfPriority, cfDomain)
                 NativeProxy.setCfMediaEnabled(cfEnabled && cfMediaExperimental)
+                // Read the latest settings on every start/restart, rather
+                // than putting credentials into Android service intents.
+                val upstream = runBlocking {
+                    withTimeout(5000L) { SettingsStore(applicationContext).upstreamConfiguration.first() }
+                }
+                if (!upstream.isValid() || !NativeProxy.setUpstreamSocks5(upstream.nativeAddress(), upstream.mode)) {
+                    throw IllegalStateException("Некорректная конфигурация SOCKS5")
+                }
+                lastUpstreamMode = upstream.mode
+                Log.i(TAG, "ARCH SOCKS5 event=config mode=${upstream.mode}")
                 Log.i(TAG, "ARCH MEDIA_CF event=config enabled=${cfEnabled && cfMediaExperimental} experimental=true")
                 val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 1)
                 if (result == 0) {

@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# Upstream SOCKS5 uses the existing Tokio TCP and io-util features (RFC 1928/1929).
 tokio-util = "0.7"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

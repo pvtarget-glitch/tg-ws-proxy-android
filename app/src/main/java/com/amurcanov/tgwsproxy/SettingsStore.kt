@@ -42,6 +42,10 @@ class SettingsStore(private val context: Context) {
         val CUSTOM_CF_DOMAIN_ENABLED = booleanPreferencesKey("custom_cf_domain_enabled")
         val CUSTOM_CF_DOMAIN = stringPreferencesKey("custom_cf_domain")
         val PERSONAL_CF_WORKER = stringPreferencesKey("personal_cf_worker")
+        val UPSTREAM_MODE = intPreferencesKey("upstream_socks5_mode")
+        val UPSTREAM_ENDPOINT = stringPreferencesKey("upstream_socks5_endpoint")
+        val UPSTREAM_USER = stringPreferencesKey("upstream_socks5_user")
+        val UPSTREAM_PASSWORD = stringPreferencesKey("upstream_socks5_password")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val SECRET_KEY = stringPreferencesKey("secret_key")
         val LOG_SHOW_DEBUG = booleanPreferencesKey("log_show_debug")
@@ -89,6 +93,47 @@ class SettingsStore(private val context: Context) {
     val cfMediaExperimental: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_MEDIA_EXPERIMENTAL] ?: false }
     val customCfDomainEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false }
     val customCfDomain: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN] ?: "" }
+    class UpstreamConfiguration(
+        val mode: Int, val endpoint: String, val username: String, val password: String
+    ) {
+        fun nativeAddress(): String = if (username.isBlank()) endpoint else "$username:$password@$endpoint"
+
+        fun isValid(): Boolean {
+            if (mode == 0) return true
+            if (mode !in 1..2) return false
+            val split = endpoint.lastIndexOf(':')
+            if (split <= 0 || endpoint.substring(split + 1).toIntOrNull() !in 1..65535) return false
+            val host = endpoint.substring(0, split)
+            val bareHost = host.removePrefix("[").removeSuffix("]")
+            if (host.length > 255 || bareHost.isBlank() || bareHost.any {
+                    !(it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '-' || it == ':')
+                }) return false
+            return if (username.isEmpty()) password.isEmpty()
+                else password.isNotEmpty() && !username.contains(':') && !username.contains('@')
+                    && username.toByteArray().size <= 255 && password.toByteArray().size <= 255
+                    && username.none { it.isISOControl() } && password.none { it.isISOControl() }
+        }
+    }
+
+    val upstreamConfiguration: Flow<UpstreamConfiguration> = context.dataStore.data.map {
+        UpstreamConfiguration(
+            it[Keys.UPSTREAM_MODE] ?: 0,
+            it[Keys.UPSTREAM_ENDPOINT] ?: "127.0.0.1:1080",
+            it[Keys.UPSTREAM_USER].orEmpty(),
+            it[Keys.UPSTREAM_PASSWORD].orEmpty()
+        )
+    }
+
+    suspend fun saveUpstreamConfiguration(config: UpstreamConfiguration) {
+        require(config.isValid())
+        context.dataStore.edit {
+            it[Keys.UPSTREAM_MODE] = config.mode
+            it[Keys.UPSTREAM_ENDPOINT] = config.endpoint
+            it[Keys.UPSTREAM_USER] = config.username
+            it[Keys.UPSTREAM_PASSWORD] = config.password
+        }
+    }
+
     data class WorkerConfiguration(
         val domain: String, val cfEnabled: Boolean, val mediaEnabled: Boolean, val domains: String
     )

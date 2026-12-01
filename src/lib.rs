@@ -89,12 +89,16 @@ pub unsafe extern "C" fn StartProxy(
 
     let host = cstr_to_string(c_host);
     let go_port = port as u16;
+    // Refuse the common accidental self-proxy configuration before binding.
+    if UPSTREAM_SOCKS5.read().as_ref().is_some_and(|cfg|
+        cfg.port == go_port && (cfg.host == "localhost" || cfg.host == "127.0.0.1" || cfg.host == "::1" || cfg.host == host)
+    ) { return -1; }
     let dc_ips_str = cstr_to_string(c_dc_ips);
     let secret_str = cstr_to_string(c_secret);
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.6.0-rc2");
+    linfo!("Rust diagnostics build: 1.2.6.0-rc3");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -207,6 +211,7 @@ pub extern "C" fn StopProxy() -> c_int {
     cfproxy::clear_cfproxy_429_cooldowns();
     media_cf::MEDIA_CF_GATE.reset();
     CF_MEDIA.store(false, Ordering::Relaxed);
+    *UPSTREAM_SOCKS5.write() = None;
     strategy_benchmark::reset_mobile_auto();
     proxy::set_ws_pool_fronting_first(true);
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -308,6 +313,7 @@ pub extern "C" fn SetMobileNetwork(v: c_int) {
 #[unsafe(no_mangle)]
 pub extern "C" fn AutoSelectMobileStrategy() -> *mut c_char {
     fn status(s: &str) -> *mut c_char { CString::new(s).unwrap_or_default().into_raw() }
+    if upstream_mode() != 0 { return status("upstream_selected"); }
     if !MOBILE_NETWORK.load(Ordering::SeqCst) { return status("not_mobile"); }
     if !strategy_benchmark::mobile_auto_available() { return status("manual_profile"); }
     if MOBILE_PROBE_RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
@@ -406,6 +412,23 @@ pub unsafe extern "C" fn SetCfProxyConfig(
             .write()
             .update_domains_list(&cfg.domains);
     }
+}
+
+/// Set upstream routing while stopped. 0=off, 1=media, 2=all relay sessions.
+/// Returns 1 on success, 0 for invalid input and -1 while running.
+/// Safety: addr is a valid NUL-terminated string or null. Do not log it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SetUpstreamSocks5(addr: *const c_char, mode: c_int) -> c_int {
+    let guard = state_cell().lock();
+    if guard.is_some() { return -1; }
+    let next = if mode == 0 {
+        None
+    } else {
+        let Some(cfg) = UpstreamSocks5::parse(&cstr_to_string(addr), mode) else { return 0; };
+        Some(cfg)
+    };
+    *UPSTREAM_SOCKS5.write() = next;
+    1
 }
 
 /// Experimental media CF fallback. Must be configured before StartProxy.

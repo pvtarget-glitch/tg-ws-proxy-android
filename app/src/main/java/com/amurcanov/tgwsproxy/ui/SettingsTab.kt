@@ -204,6 +204,9 @@ fun SettingsTab(settingsStore: SettingsStore) {
 
         Spacer(modifier = Modifier.height(8.dp))
         
+        UpstreamSocks5Card(settingsStore, isRunning)
+        Spacer(modifier = Modifier.height(12.dp))
+
         AppSectionCard {
             Column(
                 modifier = Modifier.fillMaxWidth(),
