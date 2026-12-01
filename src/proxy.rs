@@ -1665,6 +1665,7 @@ where
     // An explicitly selected CF strategy means the CF proxy, not the
     // worker path. Preserve the worker-first behavior in automatic mode.
     let use_worker = !(FORCE_CF_REGULAR.load(Ordering::Relaxed) && !is_media)
+        && !(MANUAL_DIRECT_SELECTED.load(Ordering::Relaxed) && !is_media)
         && !worker_domains.is_empty() && !fallback_dst.is_empty()
         && !is_test && !skip_cf && media_cf_allowed;
     if skip_cf
