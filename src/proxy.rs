@@ -228,7 +228,8 @@ impl WsPool {
         domains: Vec<String>,
     ) {
         // Selected upstream sessions never use speculative direct sockets.
-        if upstream_for(slot.is_media != 0).is_some() || builtin_direct_mode().is_some() { return; }
+        if (slot.is_media != 0 && personal_worker_configured())
+            || upstream_for(slot.is_media != 0).is_some() || builtin_direct_mode().is_some() { return; }
         // A confirmed TCP/WS network timeout for this target has already
         // caused a remote cooldown. Do not spend background slots probing
         // the same unavailable path while client sessions need capacity.
@@ -294,6 +295,7 @@ impl WsPool {
         let mut attempted = 0;
         for _ in 0..planned {
             if self.cancel_token.is_cancelled()
+                || (slot.is_media != 0 && personal_worker_configured())
                 || upstream_for(slot.is_media != 0).is_some()
                 || builtin_direct_mode().is_some()
                 || generation != self.generation.load(Ordering::SeqCst)
@@ -1638,14 +1640,17 @@ where
 {
     let m_tag = if is_media { " media" } else { "" };
     let fallback_dst = resolve_fallback_target(dc, is_media, is_test);
-    let skip_cf = media_skips_cf(is_media) && BUILTIN_DPI_PREFERENCE.load(Ordering::Relaxed) != 3;
     let mut worker_domains = CF_WORKER_DOMAINS.read().clone();
-    let personal_worker = personal_worker_configured();
-    if skip_cf {
-        worker_domains.retain(|d| personal_worker && is_personal_worker(d));
-    }
+    let personal_worker = !worker_domains.is_empty();
+    let worker_only = is_media && !is_test && personal_worker;
+    let skip_cf = is_media && !media_cf_enabled_for(CF_MEDIA.load(Ordering::Relaxed), personal_worker)
+        && BUILTIN_DPI_PREFERENCE.load(Ordering::Relaxed) != 3;
     let media_cf_requested = is_media && !is_test
-        && ((!skip_cf && CFPROXY_ENABLED.load(Ordering::Relaxed)) || !worker_domains.is_empty());
+        && (worker_only || (!skip_cf && CFPROXY_ENABLED.load(Ordering::Relaxed)));
+    if worker_only {
+        linfo!("ARCH MEDIA_CF event=worker_required dc={} configured_workers={} public_media_flag={}",
+            dc, worker_domains.len(), CF_MEDIA.load(Ordering::Relaxed));
+    }
     // Own a FIFO global permit for all media setup attempts and the whole
     // CF/Worker relay. A saturated queue is not an upstream failure.
     let mut media_cf_permit = if media_cf_requested {
@@ -1666,7 +1671,7 @@ where
         worker_domains.retain(|d| MEDIA_CF_GATE.route_available(dc, &format!("worker:{}", d), now_monotonic()));
     }
     let media_cf_allowed = !media_cf_requested || media_cf_permit.is_some();
-    let use_cf = CFPROXY_ENABLED.load(Ordering::Relaxed) && !is_test && !skip_cf && media_cf_allowed;
+    let use_cf = !worker_only && CFPROXY_ENABLED.load(Ordering::Relaxed) && !is_test && !skip_cf && media_cf_allowed;
     let ws_path = ws_path_for(is_test);
     let secure_port = if DISABLE_SECURE.load(Ordering::Relaxed) { 80 } else { 443 };
     // An explicitly selected CF strategy means the CF proxy, not the
@@ -1796,6 +1801,14 @@ where
         linfo!("ARCH MEDIA_CF event=connect_failed dc={} scope=individual_routes", dc);
     }
     drop(media_cf_permit);
+
+    // A configured personal Worker is the required media route. If its
+    // connection failed, let the client reconnect rather than silently
+    // forwarding media to a public relay or a known failing DC IP.
+    if worker_only {
+        linfo!("ARCH MEDIA_CF event=worker_unavailable dc={} action=retry_client_no_direct_tcp", dc);
+        return false;
+    }
 
     // Do not repeatedly enter the same failed direct path during a mobile
     // media retry. WS cooldown is a reachability heuristic, not proof that
@@ -2123,6 +2136,18 @@ async fn serve_core<R, W>(
     let dc_key = DcKey::new(dc, is_media, is_test_dc);
     let now = now_monotonic();
     let ws_path = ws_path_for(is_test_dc);
+
+    // Personal Worker configuration is authoritative for production media,
+    // before SOCKS5, the automatic/direct profile and all direct pools.
+    if is_media && !is_test_dc && personal_worker_configured() {
+        let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
+        do_fallback(
+            pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
+            is_media, splitter_fb, &clt_decryptor, &clt_encryptor,
+            &tg_encryptor, &tg_decryptor, cancel_token,
+        ).await;
+        return;
+    }
 
     // Explicit upstream is tried before CF or direct paths. Only continue
     // to another route before consuming client payload; never replay a relay.

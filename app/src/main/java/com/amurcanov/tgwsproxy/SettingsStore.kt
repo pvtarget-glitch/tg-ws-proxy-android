@@ -110,7 +110,11 @@ class SettingsStore(private val context: Context) {
     class UpstreamConfiguration(
         val mode: Int, val endpoint: String, val username: String, val password: String
     ) {
-        fun nativeAddress(): String = if (username.isBlank()) endpoint else "$username:$password@$endpoint"
+        fun nativeAddress(): String = when {
+            mode == 0 -> ""
+            username.isBlank() -> endpoint
+            else -> "$username:$password@$endpoint"
+        }
 
         fun isValid(): Boolean {
             if (mode == 0) return true
@@ -132,7 +136,7 @@ class SettingsStore(private val context: Context) {
     val upstreamConfiguration: Flow<UpstreamConfiguration> = context.dataStore.data.map {
         UpstreamConfiguration(
             it[Keys.UPSTREAM_MODE] ?: 0,
-            it[Keys.UPSTREAM_ENDPOINT] ?: "127.0.0.1:1080",
+            it[Keys.UPSTREAM_ENDPOINT].orEmpty(),
             it[Keys.UPSTREAM_USER].orEmpty(),
             it[Keys.UPSTREAM_PASSWORD].orEmpty()
         )
@@ -160,7 +164,19 @@ class SettingsStore(private val context: Context) {
         val custom = if (prefs[Keys.CUSTOM_CF_DOMAIN_ENABLED] == true)
             prefs[Keys.CUSTOM_CF_DOMAIN].orEmpty() else ""
         val domains = if (enabled) listOf(custom, worker).filter { it.isNotBlank() }.joinToString(",") else ""
-        WorkerConfiguration(worker, enabled, enabled && (prefs[Keys.CF_MEDIA_EXPERIMENTAL] ?: false), domains)
+        // Match the native parser for legacy custom-domain lists and wizard
+        // domains. A Worker is opt-in even if the public media flag is off.
+        val configuredWorker = domains.split(Regex("[,;\\s]+")).firstOrNull { item ->
+            val lower = item.trim().lowercase(java.util.Locale.ROOT)
+            val host = lower.removePrefix("worker:").removePrefix("https://")
+                .removePrefix("http://").removePrefix("wss://").removePrefix("ws://")
+                .substringBefore('/').substringBefore('?').substringBefore('#')
+                .substringBefore(':').trimEnd('.')
+            lower.startsWith("worker:") || host.endsWith(".workers.dev")
+        }.orEmpty()
+        val effectiveWorker = if (enabled) worker.ifBlank { configuredWorker } else ""
+        WorkerConfiguration(effectiveWorker, enabled,
+            enabled && ((prefs[Keys.CF_MEDIA_EXPERIMENTAL] ?: false) || effectiveWorker.isNotBlank()), domains)
     }.distinctUntilChanged()
 
     suspend fun savePersonalCfWorker(domain: String) {
