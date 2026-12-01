@@ -67,6 +67,10 @@ fun ConnectionTab(settingsStore: SettingsStore) {
     val scope = rememberCoroutineScope()
     var probingRoutes by remember { mutableStateOf(false) }
     var routeProbeReport by remember { mutableStateOf<String?>(null) }
+    var runningBenchmark by remember { mutableStateOf(false) }
+    var applyingStrategy by remember { mutableStateOf(false) }
+    var strategyReport by remember { mutableStateOf<String?>(null) }
+    var appliedStrategyId by remember { mutableStateOf("") }
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
 
     if (!isReady || savedSecretKey == "LOADING") {
@@ -171,6 +175,96 @@ fun ConnectionTab(settingsStore: SettingsStore) {
             },
             confirmButton = {
                 TextButton(onClick = { routeProbeReport = null }) { Text("Закрыть") }
+            }
+        )
+    }
+
+    if (strategyReport != null) {
+        val report = remember(strategyReport) {
+            runCatching { JSONObject(strategyReport.orEmpty()) }.getOrNull()
+        }
+        val recommended = report?.optString("recommended_id").orEmpty()
+        val results = report?.optJSONArray("results")
+        AlertDialog(
+            onDismissRequest = { if (!applyingStrategy) strategyReport = null },
+            title = { Text("Автоподбор стратегии") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth()
+                        .heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Проверены варианты подключения и ответ WebSocket PONG.",
+                        style = MaterialTheme.typography.bodySmall)
+                    Text("Результат не подтверждает передачу MTProto или загрузку медиа.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error)
+                    Text(
+                        if (recommended.isBlank())
+                            "Подходящая стратегия не обнаружена — настройки не менялись."
+                        else
+                            "Предварительная рекомендация: $recommended",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (appliedStrategyId.isNotBlank()) {
+                        Text("Применена для новых подключений: $appliedStrategyId",
+                            color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    HorizontalDivider()
+                    if (results == null || results.length() == 0) {
+                        Text("Нет результатов проверки.")
+                    } else {
+                        for (index in 0 until results.length()) {
+                            val item = results.optJSONObject(index) ?: continue
+                            val id = item.optString("id", "")
+                            val title = item.optString("name", id)
+                            val ok = item.optBoolean("ok", false)
+                            val status = item.optString("status", "failed")
+                            val timeMs = item.optLong("latency_ms", 0)
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(title, modifier = Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = if (ok) FontWeight.SemiBold else FontWeight.Normal)
+                                    Text(if (ok) "${timeMs} мс" else status,
+                                        style = MaterialTheme.typography.labelSmall)
+                                }
+                                TextButton(
+                                    enabled = ok && !applyingStrategy && isRunning,
+                                    onClick = {
+                                        applyingStrategy = true
+                                        scope.launch {
+                                            val applied = try {
+                                                withContext(Dispatchers.IO) { NativeProxy.applyStrategy(id) }
+                                            } catch (_: Exception) { false }
+                                            applyingStrategy = false
+                                            if (applied) {
+                                                appliedStrategyId = id
+                                                Toast.makeText(context,
+                                                    "Стратегия применена: $title", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                Toast.makeText(context,
+                                                    "Не удалось применить стратегию", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.align(Alignment.End)
+                                ) { Text(if (appliedStrategyId == id) "Применена" else "Применить") }
+                                HorizontalDivider()
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { strategyReport = null }, enabled = !applyingStrategy) {
+                    Text("Закрыть")
+                }
             }
         )
     }
@@ -351,6 +445,34 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(if (probingRoutes) "Проверка маршрутов…" else "Проверить маршруты (Wi-Fi / LTE)")
+                        }
+
+                        OutlinedButton(
+                            enabled = isRunning && !runningBenchmark && !probingRoutes,
+                            onClick = {
+                                if (runningBenchmark) return@OutlinedButton
+                                runningBenchmark = true
+                                appliedStrategyId = ""
+                                scope.launch {
+                                    strategyReport = try {
+                                        val result = withContext(Dispatchers.IO) {
+                                            NativeProxy.autoDetectStrategy()
+                                        }
+                                        result ?: "{\\"results\\":[],\\"recommended_id\\":\\"\\"}"
+                                    } catch (e: Exception) {
+                                        Toast.makeText(context,
+                                            "Автоподбор: ${e.javaClass.simpleName}",
+                                            Toast.LENGTH_SHORT).show()
+                                        null
+                                    } finally {
+                                        runningBenchmark = false
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (runningBenchmark) "Проверяем 6 стратегий…"
+                                 else "Автоподбор стратегии (6 маршрутов)")
                         }
 
                         ProxyStatusPanel(
