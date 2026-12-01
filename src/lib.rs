@@ -11,6 +11,7 @@ pub mod transport_policy;
 pub mod pool_policy;
 pub mod media_cf;
 pub mod route_diagnostics;
+pub mod strategy_benchmark;
 
 use config::*;
 use once_cell::sync::OnceCell;
@@ -86,7 +87,12 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.5.4-neteval");
+    linfo!("Rust diagnostics build: 1.2.5.5-autostrategy");
+    DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
+    FORCE_CF_REGULAR.store(false, Ordering::Relaxed);
+    MANUAL_DIRECT_SELECTED.store(false, Ordering::Relaxed);
+    CF_AUTO_MODE.store(true, Ordering::Relaxed);
+    *ACTIVE_STRATEGY_ID.write() = "automatic".to_string();
     cfproxy::clear_cfproxy_429_cooldowns();
     cf_routes::reset();
     proxy::reset_tcp_port_pref();
@@ -192,6 +198,11 @@ pub extern "C" fn StopProxy() -> c_int {
     media_cf::MEDIA_CF_GATE.reset();
     CF_MEDIA.store(false, Ordering::Relaxed);
     proxy::set_ws_pool_fronting_first(true);
+    DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
+    FORCE_CF_REGULAR.store(false, Ordering::Relaxed);
+    MANUAL_DIRECT_SELECTED.store(false, Ordering::Relaxed);
+    CF_AUTO_MODE.store(true, Ordering::Relaxed);
+    *ACTIVE_STRATEGY_ID.write() = "automatic".to_string();
 
     linfo!("StopProxy: exit");
     0
@@ -230,6 +241,36 @@ pub extern "C" fn NetworkChanged() -> c_int {
 pub extern "C" fn ProbeRoutesJSON() -> *mut c_char {
     let report = runtime().block_on(route_diagnostics::run_route_diagnostics());
     CString::new(report).expect("JSON report unexpectedly contained NUL").into_raw()
+}
+
+/// User-initiated test of six transport strategies. This never changes the
+/// active transport or attempts to infer media delivery from WebSocket PONG.
+#[unsafe(no_mangle)]
+pub extern "C" fn AutoDetectStrategy() -> *mut c_char {
+    if state_cell().lock().is_none() {
+        return CString::new("{\"error\":\"proxy_not_running\"}")
+            .expect("static JSON").into_raw();
+    }
+    let report = runtime().block_on(strategy_benchmark::benchmark());
+    CString::new(report).expect("JSON report unexpectedly contained NUL").into_raw()
+}
+
+/// Apply a user-selected, known profile. Returns 1 on success, 0 on invalid
+/// ID and -1 if proxy is stopped. Existing active sessions are preserved.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ApplyStrategy(c_id: *const c_char) -> c_int {
+    if state_cell().lock().is_none() { return -1; }
+    let id = cstr_to_string(c_id);
+    if !strategy_benchmark::apply_strategy(&id) { return 0; }
+    // Drain idle sockets and clear network-scoped failures for the new mode.
+    let _ = NetworkChanged();
+    1
+}
+
+/// Backward-compatible name for the existing idle-pool reset and refresh.
+#[unsafe(no_mangle)]
+pub extern "C" fn ResetNetworkPools() -> c_int {
+    NetworkChanged()
 }
 
 #[unsafe(no_mangle)]
