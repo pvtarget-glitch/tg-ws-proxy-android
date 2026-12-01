@@ -6,8 +6,10 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
 
-pub const MEDIA_CF_CONCURRENT_PER_DC: usize = 2;
+pub const MEDIA_CF_CONCURRENT_GLOBAL: usize = 2;
 pub const MEDIA_CF_COOLDOWN_START_SECS: f64 = 30.0;
 pub const MEDIA_CF_COOLDOWN_MAX_SECS: f64 = 120.0;
 
@@ -18,7 +20,6 @@ pub enum GateReject {
 
 #[derive(Default)]
 struct Slot {
-    active: usize,
     routes: HashMap<String, RouteHealth>,
 }
 
@@ -28,10 +29,20 @@ struct RouteHealth {
     cooldown_until: f64,
 }
 
-#[derive(Default)]
 pub struct MediaCfGate {
     slots: Mutex<HashMap<i32, Slot>>,
     generation: AtomicU64,
+    lanes: Semaphore,
+}
+
+impl Default for MediaCfGate {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
+            lanes: Semaphore::new(MEDIA_CF_CONCURRENT_GLOBAL),
+        }
+    }
 }
 
 pub static MEDIA_CF_GATE: Lazy<MediaCfGate> = Lazy::new(MediaCfGate::default);
@@ -61,19 +72,32 @@ pub fn cooldown_seconds(failures: u32) -> f64 {
 }
 
 impl MediaCfGate {
-    pub fn acquire(&self, dc: i32, _now: f64) -> Result<MediaCfPermit<'_>, (GateReject, u64)> {
-        let mut states = self.slots.lock();
-        let slot = states.entry(dc).or_default();
-        let limit = if crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) { 1 } else { MEDIA_CF_CONCURRENT_PER_DC };
-        if slot.active >= limit {
-            return Err((GateReject::Saturated, 0));
-        }
-        slot.active += 1;
-        Ok(MediaCfPermit {
-            gate: self,
-            dc,
+    fn permit<'a>(&'a self, dc: i32, lane: SemaphorePermit<'a>) -> MediaCfPermit<'a> {
+        let _slots = self.slots.lock();
+        MediaCfPermit {
+            gate: self, dc,
             generation: self.generation.load(Ordering::SeqCst),
-        })
+            _lane: lane,
+        }
+    }
+
+    /// FIFO admission, shared across every DC and both CF transports.
+    /// No relay starts before a slot is held; cancellation releases waiters.
+    pub async fn acquire_queued<'a>(&'a self, dc: i32, cancel: &CancellationToken) -> Option<MediaCfPermit<'a>> {
+        let lane = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            result = self.lanes.acquire() => result.ok()?,
+        };
+        Some(self.permit(dc, lane))
+    }
+
+    pub fn available_permits(&self) -> usize { self.lanes.available_permits() }
+
+    #[cfg(test)]
+    pub fn acquire(&self, dc: i32, _now: f64) -> Result<MediaCfPermit<'_>, (GateReject, u64)> {
+        let lane = self.lanes.try_acquire().map_err(|_| (GateReject::Saturated, 0))?;
+        Ok(self.permit(dc, lane))
     }
 
     pub fn route_available(&self, dc: i32, route: &str, now: f64) -> bool {
@@ -86,6 +110,8 @@ impl MediaCfGate {
         let mut slots = self.slots.lock();
         self.generation.fetch_add(1, Ordering::SeqCst);
         slots.clear();
+        // Keep the same semaphore: old active relays still occupy their lanes.
+        crate::balancer::BALANCER.write().reset_network_health();
     }
 }
 
@@ -93,6 +119,7 @@ pub struct MediaCfPermit<'a> {
     gate: &'a MediaCfGate,
     dc: i32,
     generation: u64,
+    _lane: SemaphorePermit<'a>,
 }
 
 impl MediaCfPermit<'_> {
@@ -102,6 +129,9 @@ impl MediaCfPermit<'_> {
         let mut slots = self.gate.slots.lock();
         if self.generation != self.gate.generation.load(Ordering::SeqCst) {
             return 0.0;
+        }
+        if let Some(domain) = route.strip_prefix("cf:") {
+            crate::balancer::BALANCER.write().record_outcome(self.dc, true, domain, failed);
         }
         let state = slots.entry(self.dc).or_default().routes.entry(route.to_owned()).or_default();
         if failed {
@@ -117,17 +147,7 @@ impl MediaCfPermit<'_> {
     }
 }
 
-impl Drop for MediaCfPermit<'_> {
-    fn drop(&mut self) {
-        let mut slots = self.gate.slots.lock();
-        if self.generation != self.gate.generation.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Some(state) = slots.get_mut(&self.dc) {
-            state.active = state.active.saturating_sub(1);
-        }
-    }
-}
+// The semaphore permit is released by RAII even after a network reset.
 
 #[cfg(test)]
 mod tests {
@@ -153,12 +173,13 @@ mod tests {
     }
 
     #[test]
-    fn limits_simultaneous_media_attempts_per_dc() {
+    fn limits_simultaneous_media_attempts_globally() {
         let gate = MediaCfGate::default();
         let a = gate.acquire(2, 10.0).unwrap();
-        let b = gate.acquire(2, 10.0).unwrap();
-        assert!(matches!(gate.acquire(2, 10.0), Err((GateReject::Saturated, 0))));
-        let _other_dc = gate.acquire(4, 10.0).unwrap();
+        let b = gate.acquire(4, 10.0).unwrap();
+        assert!(matches!(gate.acquire(5, 10.0), Err((GateReject::Saturated, 0))));
+        gate.reset();
+        assert!(matches!(gate.acquire(5, 11.0), Err((GateReject::Saturated, 0))));
         drop(a);
         let _third = gate.acquire(2, 11.0).unwrap();
         drop(b);

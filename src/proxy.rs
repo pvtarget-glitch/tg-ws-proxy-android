@@ -1559,12 +1559,8 @@ async fn cfproxy_acquire_ws(
         return None;
     }
 
-    let ordered = crate::balancer::BALANCER.read().get_domains_for_dc(dc);
-    let targets: Vec<crate::cf_routes::Target> = ordered
-        .iter()
-        .map(|d| crate::cfproxy::cf_domain_key(d))
-        .filter(|d| !d.is_empty())
-        .filter(|d| cfproxy_429_cooldown_remaining(d) == Duration::ZERO)
+    let targets: Vec<crate::cf_routes::Target> = ordered_cf_domains(dc, is_media)
+        .into_iter()
         .filter(|d| !is_media || MEDIA_CF_GATE.route_available(dc, &format!("cf:{}", d), now_monotonic()))
         .map(|d| crate::cf_routes::Target { host: format!("kws{}.{}", dc, d), key: d })
         .collect();
@@ -1575,8 +1571,9 @@ async fn cfproxy_acquire_ws(
     let m_tag = if is_media { " media" } else { "" };
     ldebug!(" CF fallback DC{}{}: {} домен(ов)", dc, m_tag, targets.len());
     let what = format!("DC{}{} CF proxy", dc, m_tag);
+    let group = if is_media { crate::cf_routes::GROUP_CF_MEDIA } else { crate::cf_routes::GROUP_CF };
     let (ws, target, _secure) =
-        crate::cf_routes::connect(&format!("cf:{}:{}:{}", dc, is_media, ws_path), &targets, ws_path, crate::cf_routes::GROUP_CF, label, &what, false)
+        crate::cf_routes::connect(&format!("cf:{}:{}:{}", dc, is_media, ws_path), &targets, ws_path, group, label, &what, false)
             .await?;
     clear_cfproxy_429_cooldown(&target.key);
     if !is_media && crate::balancer::BALANCER.write().update_domain_for_dc(dc, &target.key) {
@@ -1640,27 +1637,22 @@ where
     let mut worker_domains = CF_WORKER_DOMAINS.read().clone();
     let media_cf_requested = is_media && !skip_cf && !is_test
         && (CFPROXY_ENABLED.load(Ordering::Relaxed) || !worker_domains.is_empty());
-    // Own one permit for the whole CF media trial (including the relay).
-    // This prevents repeated short-lived sessions from spinning up unlimited
-    // independent CF handshakes when the endpoint closes immediately.
+    // Own a FIFO global permit for all media setup attempts and the whole
+    // CF/Worker relay. A saturated queue is not an upstream failure.
     let mut media_cf_permit = if media_cf_requested {
-        match MEDIA_CF_GATE.acquire(dc, now_monotonic()) {
-            Ok(permit) => {
-                STATS.cf_media_started.fetch_add(1, Ordering::Relaxed);
-                linfo!("ARCH MEDIA_CF event=trial_start dc={} max_per_dc={}", dc,
-                    if MOBILE_NETWORK.load(Ordering::Relaxed) { 1 } else { crate::media_cf::MEDIA_CF_CONCURRENT_PER_DC });
-                Some(permit)
-            }
-            Err((reason, retry_ms)) => {
-                STATS.cf_media_suppressed.fetch_add(1, Ordering::Relaxed);
-                linfo!("ARCH MEDIA_CF event=trial_suppressed dc={} reason={:?} retry_ms={}",
-                    dc, reason, retry_ms);
-                None
-            }
+        let queued_at = std::time::Instant::now();
+        if MEDIA_CF_GATE.available_permits() == 0 {
+            linfo!("ARCH MEDIA_CF event=queued dc={} max_global={}", dc,
+                crate::media_cf::MEDIA_CF_CONCURRENT_GLOBAL);
         }
-    } else {
-        None
-    };
+        let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, &cancel_token).await else {
+            return false;
+        };
+        STATS.cf_media_started.fetch_add(1, Ordering::Relaxed);
+        linfo!("ARCH MEDIA_CF event=trial_start dc={} max_global={} queued_ms={}", dc,
+            crate::media_cf::MEDIA_CF_CONCURRENT_GLOBAL, queued_at.elapsed().as_millis());
+        Some(permit)
+    } else { None };
     if is_media {
         worker_domains.retain(|d| MEDIA_CF_GATE.route_available(dc, &format!("worker:{}", d), now_monotonic()));
     }
@@ -1714,7 +1706,7 @@ where
                 &format!("worker:{}:{}", is_media, path),
                 &targets,
                 &path,
-                crate::cf_routes::GROUP_WORKER,
+                if is_media { crate::cf_routes::GROUP_WORKER_MEDIA } else { crate::cf_routes::GROUP_WORKER },
                 &label,
                 &what,
                 false,
@@ -1770,7 +1762,16 @@ where
                     tg_enc.clone_state(), tg_dec.clone_state(), cancel_token,
                 ).await;
                 record_media_cf_outcome(&mut media_cf_permit, dc, &route, &outcome);
+                if !is_media {
+                    let failed = early_upstream_close(outcome.elapsed, outcome.down_bytes, &outcome.close_reason);
+                    if failed || outcome.down_bytes >= 64 {
+                        crate::balancer::BALANCER.write().record_outcome(dc, false, &chosen_domain, failed);
+                    }
+                }
                 return true;
+            }
+            if !is_media {
+                crate::balancer::BALANCER.write().record_outcome(dc, false, &chosen_domain, true);
             }
             if let Some(p) = media_cf_permit.as_ref() {
                 let cooldown = p.record_route(&route, now_monotonic(), true);
@@ -1790,7 +1791,7 @@ where
     // media retry. WS cooldown is a reachability heuristic, not proof that
     // every TCP service at the address is unavailable. Respect existing
     // cooldown expiry and retain direct fallback outside this situation.
-    if media_cf_requested && MOBILE_NETWORK.load(Ordering::Relaxed) {
+    if media_cf_requested {
         let now = now_monotonic();
         let configured = resolve_configured_target(dc, true);
         let dc_key = DcKey::new(dc, true, is_test);

@@ -35,6 +35,12 @@ use tokio::task::JoinSet;
 
 pub const GROUP_CF: &str = "cf";
 pub const GROUP_WORKER: &str = "worker";
+pub const GROUP_CF_MEDIA: &str = "cf_media";
+pub const GROUP_WORKER_MEDIA: &str = "worker_media";
+
+fn is_media_group(group: &str) -> bool {
+    group == GROUP_CF_MEDIA || group == GROUP_WORKER_MEDIA
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -88,8 +94,8 @@ fn network_timing() -> Timing {
 
 #[derive(Default)]
 struct Health {
-    // (key, secure) -> (число отказов подряд, до какого момента не пробовать)
-    fails: HashMap<(String, bool), (u32, Instant)>,
+    // Transport group is part of the key: media failures cannot poison chat.
+    fails: HashMap<(&'static str, String, bool), (u32, Instant)>,
     // группа -> режим, который отвечал последним (true = TLS 443)
     preferred: HashMap<&'static str, bool>,
     // (группа, ключ) -> когда маршрут последний раз ответил
@@ -120,8 +126,8 @@ pub fn preferred_secure(group: &'static str) -> bool {
         .unwrap_or_else(default_secure)
 }
 
-fn usable(h: &Health, key: &str, secure: bool, now: Instant) -> bool {
-    match h.fails.get(&(key.to_string(), secure)) {
+fn usable(h: &Health, group: &'static str, key: &str, secure: bool, now: Instant) -> bool {
+    match h.fails.get(&(group, key.to_string(), secure)) {
         Some((_, until)) => now >= *until,
         None => true,
     }
@@ -159,7 +165,7 @@ fn probe_candidate(
             let secure = if auto { m } else { primary };
             let until = h
                 .fails
-                .get(&(x.key.clone(), secure))
+                .get(&(group, x.key.clone(), secure))
                 .map(|(_, u)| *u)
                 .unwrap_or(now);
             // При равенстве предпочитаем основной режим.
@@ -175,7 +181,7 @@ fn probe_candidate(
     best.map(|(_, t, s)| (t, s))
 }
 
-fn mark_failed(key: &str, secure: bool, err: &WsError) {
+fn mark_failed(group: &'static str, key: &str, secure: bool, err: &WsError) {
     let t = *TIMING.read();
     let now = Instant::now();
     let mut h = HEALTH.lock();
@@ -189,7 +195,7 @@ fn mark_failed(key: &str, secure: bool, err: &WsError) {
         }
     }
     for m in modes {
-        let entry = h.fails.entry((key.to_string(), m)).or_insert((0, now));
+        let entry = h.fails.entry((group, key.to_string(), m)).or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         let mut delay = t.cooldown_initial;
         for _ in 1..entry.0.min(8) {
@@ -201,7 +207,7 @@ fn mark_failed(key: &str, secure: bool, err: &WsError) {
 
 fn mark_ok(group: &'static str, key: &str, secure: bool) {
     let mut h = HEALTH.lock();
-    h.fails.remove(&(key.to_string(), secure));
+    h.fails.remove(&(group, key.to_string(), secure));
     h.last_ok.insert((group, key.to_string()), Instant::now());
 }
 
@@ -247,6 +253,51 @@ async fn attempt(host: String, path: String, secure: bool, per_try: Duration) ->
     }
 }
 
+/// Media callers already hold a global relay lane. Dial only one upstream
+/// socket at a time; do not race speculative media connections or retry 429s.
+async fn race_media(
+    targets: &[Target], path: &str, group: &'static str, label: &str,
+) -> Option<(RawWebSocket, Target, bool)> {
+    let t = network_timing();
+    let deadline = tokio::time::Instant::now() + t.budget;
+    let primary = preferred_secure(group);
+    let modes = if CF_AUTO_MODE.load(Ordering::Relaxed) {
+        vec![primary, !primary]
+    } else { vec![primary] };
+    for secure in modes {
+        for target in targets {
+            if crate::cfproxy::cfproxy_429_cooldown_remaining(&target.key) > Duration::ZERO {
+                continue;
+            }
+            if !usable(&HEALTH.lock(), group, &target.key, secure, Instant::now()) {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() { return None; }
+            let result = tokio::time::timeout(
+                remaining.min(t.attempt * 2),
+                attempt(target.host.clone(), path.to_owned(), secure, t.attempt),
+            ).await.unwrap_or(Err(WsError::Timeout));
+            match result {
+                Ok(ws) => {
+                    mark_ok(group, &target.key, secure);
+                    note_winner(group, secure, label);
+                    return Some((ws, target.clone(), secure));
+                }
+                Err(e) => {
+                    mark_failed(group, &target.key, secure, &e);
+                    if crate::ws::is_http_status_error(&e, 429) {
+                        crate::cfproxy::mark_cfproxy_429_cooldown(&target.key, &e);
+                    }
+                    ldebug!("ARCH MEDIA_CF event=route_dial_failed group={} domain={} error={}",
+                        group, target.key, e.compact());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Возвращает (ws, target, secure) первого ответившего маршрута либо None.
 pub async fn race(
     targets: &[Target],
@@ -256,6 +307,9 @@ pub async fn race(
     what: &str,
     quiet: bool,
 ) -> Option<(RawWebSocket, Target, bool)> {
+    if is_media_group(group) {
+        return race_media(targets, path, group, label).await;
+    }
     let t = network_timing();
     let primary = preferred_secure(group);
     let auto = CF_AUTO_MODE.load(Ordering::Relaxed);
@@ -265,9 +319,9 @@ pub async fn race(
         let h = HEALTH.lock();
         let mut seen = std::collections::HashSet::new();
         let uniq: Vec<&Target> = targets.iter().filter(|x| seen.insert(x.key.clone())).collect();
-        let q1 = uniq.iter().filter(|x| usable(&h, &x.key, primary, now)).map(|x| (*x).clone()).collect();
+        let q1 = uniq.iter().filter(|x| usable(&h, group, &x.key, primary, now)).map(|x| (*x).clone()).collect();
         let q2 = if auto {
-            uniq.iter().filter(|x| usable(&h, &x.key, !primary, now)).map(|x| (*x).clone()).collect()
+            uniq.iter().filter(|x| usable(&h, group, &x.key, !primary, now)).map(|x| (*x).clone()).collect()
         } else {
             VecDeque::new()
         };
@@ -380,7 +434,7 @@ pub async fn race(
                         winner = Some((ws, target, secure));
                     }
                     Err(e) => {
-                        mark_failed(&target.key, secure, &e);
+                        mark_failed(group, &target.key, secure, &e);
                         if crate::ws::is_http_status_error(&e, 429) {
                             crate::cfproxy::mark_cfproxy_429_cooldown(&target.key, &e);
                         }
@@ -457,6 +511,9 @@ pub async fn connect(
     what: &str,
     quiet: bool,
 ) -> Option<(RawWebSocket, Target, bool)> {
+    if is_media_group(group) {
+        return race_media(targets, path, group, label).await;
+    }
     enum Role {
         Leader(tokio::sync::watch::Sender<Option<FlightResult>>, FlightGuard),
         Follower(tokio::sync::watch::Receiver<Option<FlightResult>>),
@@ -508,7 +565,7 @@ pub async fn connect(
                             return Some((ws, target, secure));
                         }
                         Err(e) => {
-                            mark_failed(&target.key, secure, &e);
+                            mark_failed(group, &target.key, secure, &e);
                             ldebug!("[{}] {}: победитель общего перебора не ответил: {}", label, what, e.compact());
                         }
                     }
@@ -939,8 +996,8 @@ mod tests {
         let tg = targets(1);
         // Свой домен один и «отказал» (моргнула мобильная сеть) в обоих режимах.
         let err = WsError::Timeout;
-        mark_failed(&tg[0].key, true, &err);
-        mark_failed(&tg[0].key, false, &err);
+        mark_failed(GROUP_CF, &tg[0].key, true, &err);
+        mark_failed(GROUP_CF, &tg[0].key, false, &err);
         // Раньше здесь был мгновенный None на 20+ с; теперь — проба и успех.
         let r = race(&tg, "/apiws", GROUP_CF, "t", "CF", true).await;
         assert!(r.is_some());
@@ -954,8 +1011,8 @@ mod tests {
         assert!(race(&targets(1), "/apiws", GROUP_CF, "t", "CF", true).await.is_none());
         let now = Instant::now();
         let h = HEALTH.lock();
-        assert!(!usable(&h, "d0.example", false, now));
-        assert!(!usable(&h, "d0.example", true, now));
+        assert!(!usable(&h, GROUP_CF, "d0.example", false, now));
+        assert!(!usable(&h, GROUP_CF, "d0.example", true, now));
     }
 
     #[tokio::test]

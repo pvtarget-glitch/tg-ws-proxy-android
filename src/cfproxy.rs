@@ -282,6 +282,21 @@ fn should_refresh_cfproxy_domains() -> bool {
 
 
 
+/// Ordered, deduplicated route candidates. Explicit HTTP 429 backoff
+/// remains shared because the upstream's rate limit must be respected.
+pub fn ordered_cf_domains(dc: i32, media: bool) -> Vec<String> {
+    let ordered = if media {
+        crate::balancer::BALANCER.write().next_media_domains(dc)
+    } else {
+        crate::balancer::BALANCER.read().get_domains_for_dc(dc)
+    };
+    let mut seen = std::collections::HashSet::new();
+    ordered.into_iter().map(|d| cf_domain_key(&d))
+        .filter(|d| !d.is_empty() && seen.insert(d.clone()))
+        .filter(|d| cfproxy_429_cooldown_remaining(d) == Duration::ZERO)
+        .collect()
+}
+
 pub fn init_cfproxy_domains() {
     let defaults = default_cfproxy_domains();
     let cached = load_cfproxy_domains_from_cache();
