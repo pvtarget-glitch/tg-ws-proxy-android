@@ -53,6 +53,22 @@ class ProxyService : Service() {
                 !cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
+    private fun sessionNetworkLabel(): String {
+        val manager = networkManager ?: getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return "Unknown"
+        val cap = manager.activeNetwork?.let { manager.getNetworkCapabilities(it) } ?: return "Offline"
+        return when {
+            cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+            cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
+            else -> "Other"
+        }
+    }
+
+    private fun sessionHeader(worker: String, strategy: String): String =
+        "ARCH SESSION event=start version=" + BuildConfig.VERSION_NAME +
+            " network=" + sessionNetworkLabel() + " cf_worker=" + worker + " strategy=" + strategy
+
     private fun observeMobileHealth(raw: String) {
         if (lastBuiltinDpiMode != 0) return
         val now = android.os.SystemClock.elapsedRealtime()
@@ -328,8 +344,7 @@ class ProxyService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                // Do not erase previous test runs when the service restarts.
-                // The user may clear the journal explicitly in the Logs tab.
+                // An accepted start creates a fresh session journal in startProxy.
                 val bindIp = intent.getStringExtra(EXTRA_BIND_IP) ?: "127.0.0.1"
                 val port = intent.getIntExtra(EXTRA_PORT, 1443)
                 val ips = intent.getStringExtra(EXTRA_IPS) ?: ""
@@ -382,6 +397,8 @@ class ProxyService : Service() {
                            cfDomain: String = "", secretKey: String = "",
                            cfMediaExperimental: Boolean = false) {
         if (_isRunning.value || stopInProgress) return
+        val session = LogManager.clearLogs(sessionHeader("pending", "pending"))
+        LogManager.startListening()
         _isVerifiedRunning.value = false
 
         // Save params for restart
@@ -417,6 +434,8 @@ class ProxyService : Service() {
             val canObtainPort = isPortAvailable(bindIp, port)
             if (!canObtainPort) {
                 val str = getString(R.string.port_is_not_available, port)
+                LogManager.updateSessionHeader(session, sessionHeader("unknown", "not_started"))
+                Log.e(TAG, "Proxy start failed: port unavailable")
                 serviceScope.launch(Dispatchers.Main) {
                     Toast.makeText(this@ProxyService, str, Toast.LENGTH_SHORT).show()
                     updateNotification(str, force = true)
@@ -458,6 +477,14 @@ class ProxyService : Service() {
                     throw IllegalStateException("Некорректный транспортный режим")
                 }
                 lastBuiltinDpiMode = builtinMode
+                val strategyLabel = when (builtinMode) {
+                    1 -> "multi_split"
+                    2 -> "split_oob"
+                    3 -> "cloudflare"
+                    else -> "auto"
+                }
+                val workerStatus = if (workerConfig.domain.isNotBlank()) "configured" else "off"
+                LogManager.updateSessionHeader(session, sessionHeader(workerStatus, strategyLabel))
                 Log.i(TAG, "ARCH SOCKS5 event=config mode=${upstream.mode} builtin=${builtinMode}")
                 Log.i(TAG, "ARCH MEDIA_CF event=config enabled=${workerConfig.mediaEnabled} personal_worker=${workerConfig.domain.isNotBlank()}")
                 val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 1)

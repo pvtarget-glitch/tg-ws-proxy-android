@@ -48,6 +48,39 @@ class LogJournalTest {
     }
 
     @Test
+    fun onlyConsecutiveIdenticalErrorsAreCollapsedInExport() {
+        val journal = LogJournal(maxEntries = 8, maxBytes = 2048)
+        journal.append("t1 E: timeout", "timeout")
+        journal.append("t2 E: timeout", "timeout")
+        journal.append("t3 I: connected")
+        journal.append("t4 E: timeout", "timeout")
+        val snapshot = journal.snapshot()
+        assertEquals(listOf("t1 E: timeout x2", "t3 I: connected", "t4 E: timeout"), snapshot.lines)
+        assertEquals(4L, snapshot.stats.captured)
+        assertEquals(3L, snapshot.stats.stored)
+        assertEquals(1L, snapshot.stats.collapsed)
+        assertFalse(snapshot.stats.truncated)
+        assertEquals(snapshot.lines.sumOf { it.toByteArray(Charsets.UTF_8).size.toLong() + 1L }, snapshot.stats.bytes)
+    }
+
+    @Test
+    fun sessionHeaderRemainsFirstAndResetRemovesOldRecords() {
+        val journal = LogJournal(maxEntries = 3, maxBytes = 2048)
+        journal.append("old session")
+        journal.clear()
+        journal.setSessionHeader("session pending")
+        journal.append("first")
+        journal.setSessionHeader("session ready")
+        journal.append("second")
+        journal.append("third")
+        val snap = journal.snapshot()
+        assertEquals(listOf("session ready", "second", "third"), snap.lines)
+        assertTrue(snap.asText().startsWith("session ready\n"))
+        assertEquals(1L, snap.stats.evicted)
+        assertFalse(snap.asText().contains("old session"))
+    }
+
+    @Test
     fun previousSnapshotCannotBeChangedByNewEntriesOrClear() {
         val journal = LogJournal(maxEntries = 2, maxBytes = 2048)
         journal.append("alpha")

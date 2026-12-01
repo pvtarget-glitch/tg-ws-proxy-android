@@ -444,6 +444,7 @@ fun SettingsTab(settingsStore: SettingsStore) {
                     Text(
                         stringResource(com.amurcanov.tgwsproxy.R.string.experimental_cf_media),
                         style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f)
                     )
                     Switch(
@@ -491,7 +492,7 @@ fun SettingsTab(settingsStore: SettingsStore) {
                         singleLine = true,
                         placeholder = { Text("example.com, запасной.org") },
                         supportingText = {
-                            Text("Через запятую. Заменяет общий список доменов.")
+                            Text("Через запятую. Заменяет общий список доменов.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(24.dp),
