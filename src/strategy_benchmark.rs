@@ -65,7 +65,10 @@ fn candidates() -> Vec<Candidate> {
     let host = ws_domains(2, false).into_iter().next().unwrap_or_default();
     let worker = crate::cfproxy::personal_worker_probe_host();
     let cf = worker.clone().or_else(|| cf_domain().map(|domain| format!("kws2.{}", domain))).unwrap_or_default();
-    let cf_path = if worker.is_some() { "/kws2" } else { WS_PATH };
+    let cf_path = if worker.is_some() {
+        let dst = resolve_fallback_target(2, false, false);
+        crate::proxy::worker_ws_path(2, false, &dst).unwrap_or_default()
+    } else { WS_PATH.to_string() };
     let make_direct = |id, name, secure, dpi_split, sni| Candidate {
         id, name, host: host.clone(), dial_ip: ip.clone(),
         secure, dpi_split, sni, cf: false, path: WS_PATH.into()
@@ -80,12 +83,12 @@ fn candidates() -> Vec<Candidate> {
         Candidate {
             id: "cf_tls_split", name: "Cloudflare TLS 443",
             host: cf.clone(), dial_ip: cf.clone(), secure: true,
-            dpi_split: true, sni: None, cf: true, path: cf_path.into()
+            dpi_split: true, sni: None, cf: true, path: cf_path.clone()
         },
         Candidate {
             id: "cf_plain_80", name: "Cloudflare HTTP 80",
             host: cf.clone(), dial_ip: cf, secure: false,
-            dpi_split: true, sni: None, cf: true, path: cf_path.into()
+            dpi_split: true, sni: None, cf: true, path: cf_path.clone()
         },
     ]
 }

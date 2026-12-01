@@ -106,7 +106,7 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                     }
                     2 -> {
                         Text("2. Код Worker", fontWeight = FontWeight.Bold)
-                        Text("Администратор заменяет код Hello World и нажимает Deploy. Шаблон 1.2.6.2 поддерживает отдельные маршруты чатов и медиа, а также POST /api и /apiw1 только к фиксированным адресам Telegram DC.")
+                        Text("Администратор заменяет код Hello World и нажимает Deploy. Шаблон 1.2.6.4 передаёт чаты и медиа через WebSocket → TCP к фиксированным адресам Telegram DC на порту 443. Старый шаблон WebSocket → WebSocket необходимо заменить.")
                         Text("Если Worker уже создан в предыдущей версии приложения, совершеннолетнему администратору необходимо заменить его код новым шаблоном и повторно выполнить Deploy. Обновление APK само по себе не обновляет удалённый Worker.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("Worker доступен по публичному адресу; возможны лимиты и расходы по тарифу аккаунта. Не публикуйте его адрес без необходимости.", style = MaterialTheme.typography.bodySmall)
                         Button(modifier = Modifier.fillMaxWidth(), enabled = adminConfirmed, onClick = {
@@ -133,7 +133,7 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                             supportingText = { Text("HTTPS, без пути и параметров.") },
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Text("Сохранение включит личный Worker для медиа. Проверка отдельно проверяет WebSocket чатов и медиа; HTTP 101 не гарантирует загрузку файлов.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Сохранение включит личный Worker для медиа. Чаты и медиа используют один TCP-маршрут. HTTP 101 проверяет подключение, но не гарантирует загрузку файлов.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Button(
                             enabled = !busy && domain != null,
                             modifier = Modifier.fillMaxWidth(),
@@ -159,7 +159,7 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                                         }
                                         val result = describeRoute("Чаты", "chat") + "\n" +
                                             describeRoute("Медиа", "media") + "\n" +
-                                            "Полная загрузка файлов не проверена."
+                                            "Общий TCP-маршрут проверен только на этапе подключения. Полная загрузка файлов не проверена."
                                         val saved = if (applied) "Сохранён и применён."
                                             else if (!active) "Сохранён. Будет применён при запуске прокси."
                                             else "Сохранён. Применение в активном прокси не подтверждено; перезапустите его."

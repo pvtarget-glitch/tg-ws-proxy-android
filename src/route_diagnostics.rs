@@ -123,14 +123,17 @@ pub async fn probe_cf_worker(domain: &str) -> String {
         };
         (ok, detail, elapsed_ms)
     }
-    let (chat, media) = tokio::join!(probe(domain, false), probe(domain, true));
+    // Both session types now have the same Worker/TCP endpoint.
+    // Avoid a redundant connection and do not claim a media payload test.
+    let chat = probe(domain, false).await;
+    let media = chat.clone();
     serde_json::json!({
         "ok": chat.0 && media.0,
         "detail": format!("chat: {}; media: {}", chat.1, media.1),
         "elapsed_ms": chat.2.max(media.2),
         "chat": {"ok": chat.0, "detail": chat.1, "elapsed_ms": chat.2},
         "media": {"ok": media.0, "detail": media.1, "elapsed_ms": media.2},
-        "scope": "websocket_handshake_only", "full_media_download_verified": false
+        "scope": "websocket_handshake_only", "shared_tcp_route": true, "full_media_download_verified": false
     }).to_string()
 }
 
@@ -149,7 +152,10 @@ pub async fn run_route_diagnostics() -> String {
         probes.push(p);
     }
     let worker = crate::cfproxy::personal_worker_probe_host();
-    let cf = worker.as_ref().map(|d| (d.clone(), "/kws2".to_string()))
+    let cf = worker.as_ref().and_then(|d| {
+        let dst = resolve_fallback_target(2, false, false);
+        worker_ws_path(2, false, &dst).map(|path| (d.clone(), path))
+    })
         .or_else(|| choose_cf_domain().map(|d| (format!("kws2.{}", d), WS_PATH.into())));
     if let Some((host, path)) = cf {
         for (id, secure) in [("cf_tls_split", true), ("cf_plain_80", false)] {

@@ -91,17 +91,33 @@ pub fn ws_domains(dc: i32, is_media: bool) -> Vec<String> {
     }
 }
 
-/// Keep legacy chat workers compatible; media has an explicit, distinct
-/// endpoint. The bundled Worker restricts routing to Telegram hostnames.
-pub fn worker_ws_path(dc: i32, is_media: bool, fallback_dst: &str) -> Option<String> {
-    let effective = DC_OVERRIDES.get(&dc).copied().unwrap_or(dc);
-    if !(1..=5).contains(&effective) {
+/// The Worker transports raw MTProto TCP for both session types. The
+/// signed media DC remains in the encrypted initialization, not the URL.
+/// The destination must match the fixed production DC table.
+pub fn worker_ws_path(dc: i32, _is_media: bool, fallback_dst: &str) -> Option<String> {
+    let expected = *DC_DEFAULT_IPS.get(&dc)?;
+    if fallback_dst != expected {
         return None;
     }
-    if is_media {
-        Some(format!("/kws{}-1", effective))
-    } else {
-        Some(format!("/apiws?dst={}&dc={}", fallback_dst, dc))
+    Some(format!("/apiws?dst={}&dc={}", expected, dc))
+}
+
+#[cfg(test)]
+mod worker_tcp_path_tests {
+    use super::*;
+
+    #[test]
+    fn chat_and_media_use_same_validated_dc_endpoint() {
+        for dc in [1, 2, 3, 4, 5, 203] {
+            let dst = DC_DEFAULT_IPS[&dc];
+            let expected = format!("/apiws?dst={}&dc={}", dst, dc);
+            assert_eq!(worker_ws_path(dc, false, dst), Some(expected.clone()));
+            assert_eq!(worker_ws_path(dc, true, dst), Some(expected));
+        }
+        assert!(worker_ws_path(2, true, "").is_none());
+        assert!(worker_ws_path(2, false, "127.0.0.1").is_none());
+        assert!(worker_ws_path(2, true, DC_DEFAULT_IPS[&4]).is_none());
+        assert!(worker_ws_path(9, true, "149.154.167.51").is_none());
     }
 }
 
@@ -1722,7 +1738,7 @@ where
                 return false;
             };
             ldebug!("ARCH CF_WORKER event=route dc={} media={} path={}", dc, is_media,
-                if is_media { path.as_str() } else { "/apiws" });
+                "/apiws");
             let mut candidates = pools.cf_worker.available_domains(worker_domains.clone()).await;
             candidates.sort_by_key(|d| !is_personal_worker(d));
             linfo!(
