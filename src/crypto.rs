@@ -1,4 +1,4 @@
-use crate::config::ZERO64;
+use crate::config::{DC_IDX_POS, HANDSHAKE_LEN, PROTO_TAG_POS, ZERO64};
 use aes::cipher::{KeyIvInit, StreamCipher};
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
 
@@ -58,6 +58,40 @@ pub fn new_aes_ctr(key: &[u8], iv: &[u8]) -> TrackedStream {
 // ---------------------------------------------------------------------------
 // MTProto Splitter
 // ---------------------------------------------------------------------------
+
+/// MTProxy encodes media with a negative signed DC ID; the 10000 offset
+/// is reserved for test DCs, NOT production media.
+/// https://core.telegram.org/mtproto/mtproto-transports#transport-obfuscation
+pub fn decode_mtproxy_dc(raw: i16) -> (i32, bool, bool) {
+    let magnitude = i32::from(raw).abs();
+    let test = magnitude >= 10_000;
+    (if test { magnitude - 10_000 } else { magnitude }, raw < 0, test)
+}
+
+/// Direct TCP/WebSocket relay routes already select the environment via
+/// the endpoint. Keep the existing normalized signed DC in the relay
+/// header (production DC2 media = -2; DC2 chat = +2).
+pub fn relay_dc_index(dc: i32, media: bool) -> Option<i16> {
+    if !(1..10_000).contains(&dc) { return None; }
+    i16::try_from(if media { -dc } else { dc }).ok()
+}
+
+/// Encrypt the initialization record exactly once and keep the CTR stream
+/// advanced by 64 bytes. Only the encrypted final eight bytes go on wire.
+pub fn seal_relay_header(
+    init: &mut [u8; HANDSHAKE_LEN],
+    proto: u32,
+    dc_index: i16,
+    tail_random: [u8; 2],
+    encryptor: &mut TrackedStream,
+) {
+    let mut plain = *init;
+    LittleEndian::write_u32(&mut plain[PROTO_TAG_POS..PROTO_TAG_POS + 4], proto);
+    LittleEndian::write_i16(&mut plain[DC_IDX_POS..DC_IDX_POS + 2], dc_index);
+    plain[DC_IDX_POS + 2..HANDSHAKE_LEN].copy_from_slice(&tail_random);
+    encryptor.xor(&mut plain);
+    init[PROTO_TAG_POS..].copy_from_slice(&plain[PROTO_TAG_POS..]);
+}
 
 pub const PROTO_ABRIDGED: i32 = 0;
 pub const PROTO_INTERMEDIATE: i32 = 1;
@@ -296,4 +330,47 @@ pub fn write_be_u16(buf: &mut [u8], v: u16) {
 #[allow(dead_code)]
 pub fn write_be_u64(buf: &mut [u8], v: u64) {
     BigEndian::write_u64(buf, v);
+}
+
+#[cfg(test)]
+mod relay_header_tests {
+    use super::*;
+
+    #[test]
+    fn production_media_sign_and_test_offset_are_distinct() {
+        for dc in 1..=5 {
+            assert_eq!(decode_mtproxy_dc(dc as i16), (dc, false, false));
+            assert_eq!(decode_mtproxy_dc(-dc as i16), (dc, true, false));
+            assert_eq!(decode_mtproxy_dc((10_000 + dc) as i16), (dc, false, true));
+            assert_eq!(decode_mtproxy_dc(-(10_000 + dc) as i16), (dc, true, true));
+            assert_eq!(relay_dc_index(dc, false), Some(dc as i16));
+            assert_eq!(relay_dc_index(dc, true), Some(-dc as i16));
+        }
+        assert_eq!(decode_mtproxy_dc(i16::MIN), (22768, true, true));
+        assert_eq!(relay_dc_index(0, true), None);
+        assert_eq!(relay_dc_index(10002, true), None);
+        assert_eq!(relay_dc_index(203, true), Some(-203));
+    }
+
+    #[test]
+    fn relay_header_roundtrip_preserves_key_material_and_stream_position() {
+        for (dc, media) in [(1, true), (2, true), (4, true), (5, true), (2, false), (203, true)] {
+            let mut init = [0x53u8; HANDSHAKE_LEN];
+            let original = init;
+            let mut enc = new_aes_ctr(&init[8..40], &init[40..56]);
+            let idx = relay_dc_index(dc, media).unwrap();
+            seal_relay_header(&mut init, 0xDDDDDDDD, idx, [9, 7], &mut enc);
+            assert_eq!(&init[..PROTO_TAG_POS], &original[..PROTO_TAG_POS]);
+            let mut dec = new_aes_ctr(&init[8..40], &init[40..56]);
+            let mut clear = init;
+            dec.xor(&mut clear);
+            assert_eq!(LittleEndian::read_u32(&clear[56..60]), 0xDDDDDDDD);
+            assert_eq!(LittleEndian::read_i16(&clear[60..62]), idx);
+            assert_eq!(&clear[62..64], &[9, 7]);
+            let mut payload = [0x12u8; 37];
+            enc.xor(&mut payload);
+            dec.xor(&mut payload);
+            assert_eq!(payload, [0x12u8; 37]);
+        }
+    }
 }

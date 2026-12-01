@@ -153,20 +153,9 @@ async fn probe(c: Candidate) -> StrategyResult {
     }
 }
 
-fn builtin_id(id: &str) -> bool {
-    matches!(id, "direct_dpi_multisplit" | "direct_dpi_oob")
-}
-
-fn route_priority(id: &str, personal: bool) -> u8 {
-    if personal {
-        match id { "cf_tls_split" => 0, "cf_plain_80" => 1, _ if builtin_id(id) => 2, _ => 3 }
-    } else if builtin_id(id) { 0 } else { 1 }
-}
-
 fn best_id(results: &[StrategyResult]) -> String {
-    let personal = personal_worker_configured();
     results.iter().filter(|r| r.ok)
-        .min_by_key(|r| (route_priority(r.id, personal), r.latency_ms))
+        .min_by_key(|r| r.latency_ms)
         .map(|r| r.id.to_string())
         .unwrap_or_default()
 }
@@ -242,7 +231,7 @@ fn profile(id: &str) -> Option<Profile> {
 /// winner or a failed fallback. This only influences future connections.
 pub fn apply_strategy(id: &str) -> bool {
     let Some(p) = profile(id) else { return false; };
-    if p.cf_enabled && cf_domain().is_none() {
+    if p.cf_enabled && !personal_worker_configured() && cf_domain().is_none() {
         lwarn!("ARCH STRATEGY event=apply_rejected reason=cf_not_configured");
         return false;
     }
@@ -299,7 +288,7 @@ pub fn mobile_candidate(report: &str) -> Option<String> {
         let p = profile(id)?;
         if p.force_cf && !cf_enabled { return None; }
         Some((row.get("latency_ms")?.as_u64()?, id))
-    }).min_by_key(|(latency, id)| (route_priority(id, personal), *latency))
+    }).min_by_key(|(latency, _)| *latency)
         .and_then(|(_, id)| (id != current).then(|| id.to_owned()))
 }
 
@@ -345,6 +334,18 @@ mod tests {
         assert!(modes.iter().any(|c| c.id == "direct_ws_80" && !c.secure));
         assert!(modes.iter().any(|c| c.id == "direct_wss_split" && c.dpi_split));
         assert!(modes.iter().any(|c| c.id == "cf_tls_split" && c.cf));
+    }
+
+    #[test]
+    fn lowest_successful_latency_wins_without_transport_bias() {
+        let row = |id, ok, latency_ms| StrategyResult {
+            id, name: "test", ok, handshake: ok, latency_ms,
+            status: "test", detail: String::new(),
+        };
+        let results = vec![row("cf_tls_split", true, 140),
+            row("cf_plain_80", true, 75), row("direct_dpi_multisplit", true, 90),
+            row("direct_wss_443", false, 1)];
+        assert_eq!(best_id(&results), "cf_plain_80");
     }
 
     #[test]

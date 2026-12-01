@@ -179,11 +179,14 @@ pub async fn run_route_diagnostics() -> String {
     }
     results.sort_by_key(|(index, _)| *index);
     let list: Vec<Outcome> = results.into_iter().map(|(_, outcome)| outcome).collect();
+    let recommended = list.iter().filter(|r| r.ok).min_by_key(|r| r.elapsed_ms)
+        .map(|r| r.id).unwrap_or("");
     serde_json::json!({
         "schema": "tgwsproxy.route_probe.v1",
         "scope": "websocket_handshake_only",
         "full_media_download_verified": false,
         "running_configured": proxy_running_configured,
+        "recommended_id": recommended,
         "results": list
     }).to_string()
 }

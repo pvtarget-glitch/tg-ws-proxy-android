@@ -2068,27 +2068,19 @@ async fn serve_core<R, W>(
         return;
     }
 
-    let dc_raw = LittleEndian::read_u16(&decrypted[DC_IDX_POS..DC_IDX_POS + 2]) as i16;
-    let mut dc = dc_raw as i32;
-    if dc < 0 {
-        dc = -dc;
-    }
-    let is_media = dc_raw < 0;
-
-    // Test DC: proxy_config.force_test_dc или dc >= 10000.
-    let mut is_test_dc = FORCE_TEST_DC.load(Ordering::Relaxed) || dc >= 10000;
-    if dc >= 10000 {
-        linfo!("[{}] test DC{} -> DC{}", label, dc, dc - 10000);
-        dc -= 10000;
-    }
-    // force_test_dc тянет весь трафик на тестовые IP/путь.
-    if FORCE_TEST_DC.load(Ordering::Relaxed) {
-        is_test_dc = true;
-    }
+    let dc_raw = LittleEndian::read_i16(&decrypted[DC_IDX_POS..DC_IDX_POS + 2]);
+    let (dc, is_media, encoded_test) = decode_mtproxy_dc(dc_raw);
+    let is_test_dc = FORCE_TEST_DC.load(Ordering::Relaxed) || encoded_test;
+    let Some(dc_idx) = relay_dc_index(dc, is_media) else {
+        STATS.connections_bad.fetch_add(1, Ordering::Relaxed);
+        lwarn!("ARCH HANDSHAKE event=invalid_dc raw_dc={}", dc_raw);
+        return;
+    };
     let m_tag = if is_media { " media" } else { "" };
-
-    let proto_int = proto; // u32 tag; MsgSplitter маппит через proto_tag_to_type
-    let dc_idx = if is_media { -dc } else { dc };
+    let proto_int = proto;
+    // No payload, key material or credentials in this diagnostic.
+    ldebug!("ARCH HANDSHAKE event=dc_mapping raw_dc={} upstream_dc={} media={} test={}",
+        dc_raw, dc_idx, is_media, is_test_dc);
 
     ldebug!(
         "[{}] handshake ok: DC{}{} proto=0x{:08X}{}",
@@ -2123,22 +2115,9 @@ async fn serve_core<R, W>(
     let mut tg_encryptor = new_aes_ctr(&relay_init[8..40], &relay_init[40..56]);
     let tg_decryptor = new_aes_ctr(&tg_dec_prekey_and_iv[..32], &tg_dec_prekey_and_iv[32..]);
 
-    let mut dc_bytes = [0u8; 2];
-    LittleEndian::write_u16(&mut dc_bytes, dc_idx as u16);
-
-    let mut tail_plain = [0u8; 8];
-    tail_plain[0..4].copy_from_slice(proto_tag);
-    tail_plain[4..6].copy_from_slice(&dc_bytes);
-    rand::thread_rng().fill_bytes(&mut tail_plain[6..8]);
-
-    let mut encrypted_full = relay_init;
-    tg_encryptor.xor(&mut encrypted_full);
-
-    let mut keystream_tail = [0u8; 8];
-    for i in 0..8 {
-        keystream_tail[i] = encrypted_full[56 + i] ^ relay_init[56 + i];
-        relay_init[56 + i] = tail_plain[i] ^ keystream_tail[i];
-    }
+    let mut tail_random = [0u8; 2];
+    rand::thread_rng().fill_bytes(&mut tail_random);
+    seal_relay_header(&mut relay_init, proto, dc_idx, tail_random, &mut tg_encryptor);
 
     // clt_encryptor: prekey/iv = reverse(client_dec_prekey_iv), key=SHA256+secret.
     let mut clt_enc_prekey_and_iv = [0u8; 48];

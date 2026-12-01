@@ -122,7 +122,17 @@ fn default_secure() -> bool {
 }
 
 pub fn preferred_secure(group: &'static str) -> bool {
-    if is_worker_group(group) && personal_worker_configured() { return true; }
+    if is_worker_group(group) && personal_worker_configured() {
+        // Media retains TLS-first policy. For chat, respect a selected
+        // successful port-80 strategy rather than silently forcing TLS.
+        if group == GROUP_WORKER {
+            let selected = ACTIVE_STRATEGY_ID.read();
+            if matches!(selected.as_str(), "cf_plain_80" | "auto:cf_plain_80") {
+                return false;
+            }
+        }
+        return true;
+    }
     HEALTH
         .lock()
         .preferred
@@ -268,7 +278,7 @@ async fn race_media(
     let primary = preferred_secure(group);
     let personal = is_worker_group(group) && personal_worker_configured();
     let modes = if personal {
-        vec![true, false]
+        vec![primary, !primary]
     } else if CF_AUTO_MODE.load(Ordering::Relaxed) {
         vec![primary, !primary]
     } else { vec![primary] };
@@ -283,7 +293,7 @@ async fn race_media(
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return None; }
             // Reserve part of the total budget for the fallback port.
-            let attempt_budget = if personal && secure {
+            let attempt_budget = if personal && secure == primary {
                 remaining.min(t.attempt).min(t.budget / 2)
             } else { remaining.min(t.attempt * 2) };
             let result = tokio::time::timeout(
@@ -320,8 +330,8 @@ pub async fn race(
     quiet: bool,
 ) -> Option<(RawWebSocket, Target, bool)> {
     if is_media_group(group) || (is_worker_group(group) && personal_worker_configured()) {
-        // For a personal Worker, exhaust available TLS attempts before 80.
-        // Never race plaintext against a still-pending TLS attempt.
+        // For a personal Worker, exhaust the selected primary mode first.
+        // Media and unselected chat routes still prefer TLS.
         return race_media(targets, path, group, label).await;
     }
     let t = network_timing();

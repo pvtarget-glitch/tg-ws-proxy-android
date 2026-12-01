@@ -136,6 +136,7 @@ pub struct BuiltinDpiStream {
     mode: i32,
     first_chunk_sent: bool,
     urgent_pending: bool,
+    skip_split_delay: bool,
     queue: std::collections::VecDeque<(Vec<u8>, usize)>,
     inter_chunk_delay: Option<Pin<Box<tokio::time::Sleep>>>,
 }
@@ -192,6 +193,7 @@ impl BuiltinDpiStream {
             mode,
             first_chunk_sent: false,
             urgent_pending: mode == 3,
+            skip_split_delay: name.is_some_and(|host| host.ends_with(".workers.dev")),
             queue: std::collections::VecDeque::new(),
             inter_chunk_delay: None,
         }
@@ -233,7 +235,7 @@ impl BuiltinDpiStream {
             }
             self.queue.pop_front();
             self.first_chunk_sent = true;
-            if !self.queue.is_empty() {
+            if !self.queue.is_empty() && !self.skip_split_delay {
                 // Separate writes; TCP segmentation itself remains under OS control.
                 self.inter_chunk_delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(if self.mode >= 2 { 3 } else { 5 }))));
             }
