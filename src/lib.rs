@@ -89,6 +89,7 @@ pub unsafe extern "C" fn StartProxy(
     cfproxy::clear_cfproxy_429_cooldowns();
     cf_routes::reset();
     proxy::reset_tcp_port_pref();
+    cfproxy::clear_doh_cache();
     media_cf::MEDIA_CF_GATE.reset();
     linfo!("ARCH MEDIA_CF event=start enabled={} max_per_dc={} cooldown_start_secs={}",
         CF_MEDIA.load(Ordering::Relaxed), media_cf::MEDIA_CF_CONCURRENT_PER_DC,
@@ -213,6 +214,7 @@ pub extern "C" fn NetworkChanged() -> c_int {
         DC_FAIL_UNTIL.write().clear();
         WS_BLACKLIST.write().clear();
         proxy::reset_tcp_port_pref();
+        cfproxy::clear_doh_cache();
         media_cf::MEDIA_CF_GATE.reset();
         pools.ws.network_changed().await;
         pools.cf_worker.close_all().await;
