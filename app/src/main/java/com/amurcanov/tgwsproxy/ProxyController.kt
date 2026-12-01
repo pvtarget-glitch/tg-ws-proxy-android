@@ -28,10 +28,9 @@ object ProxyController {
         val isExperimental = settingsStore.isExperimentalMode.first()
         val isDcAuto = settingsStore.isDcAuto.first()
         val poolSize = settingsStore.poolSize.first()
-        val cfEnabled = settingsStore.cfproxyEnabled.first()
-        val cfMediaExperimental = settingsStore.cfMediaExperimental.first()
-        val customCfDomainEnabled = settingsStore.customCfDomainEnabled.first()
-        val customCfDomain = settingsStore.customCfDomain.first().trim()
+        val workerConfig = settingsStore.workerConfiguration.first()
+        val cfEnabled = workerConfig.cfEnabled
+        val cfMediaExperimental = workerConfig.mediaEnabled
         val secretKey = ensureSecretKey(settingsStore)
 
         val parsedIps = buildList {
@@ -67,7 +66,7 @@ object ProxyController {
                 putExtra(ProxyService.EXTRA_CFPROXY_PRIORITY, true)
                 putExtra(
                     ProxyService.EXTRA_CFPROXY_DOMAIN,
-                    if (customCfDomainEnabled && cfEnabled) customCfDomain else ""
+                    workerConfig.domains
                 )
                 putExtra(ProxyService.EXTRA_SECRET_KEY, secretKey)
             }

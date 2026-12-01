@@ -94,7 +94,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.6.0-rc1");
+    linfo!("Rust diagnostics build: 1.2.6.0-rc2");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -257,6 +257,15 @@ pub extern "C" fn NetworkChanged() -> c_int {
 pub extern "C" fn ProbeRoutesJSON() -> *mut c_char {
     let report = runtime().block_on(route_diagnostics::run_route_diagnostics());
     CString::new(report).expect("JSON report unexpectedly contained NUL").into_raw()
+}
+
+/// Probe the exact Worker endpoint, even when the local proxy is stopped.
+/// Safety: c_domain must be a valid NUL-terminated string or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ProbeCfWorkerJSON(c_domain: *const c_char) -> *mut c_char {
+    let domain = cstr_to_string(c_domain);
+    let report = runtime().block_on(route_diagnostics::probe_cf_worker(&domain));
+    CString::new(report).unwrap_or_default().into_raw()
 }
 
 /// User-initiated test of six transport strategies. This never changes the

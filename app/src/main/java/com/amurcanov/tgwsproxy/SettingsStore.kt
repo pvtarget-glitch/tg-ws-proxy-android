@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "proxy_settings")
 
@@ -40,6 +41,7 @@ class SettingsStore(private val context: Context) {
         val CF_MEDIA_EXPERIMENTAL = booleanPreferencesKey("cf_media_experimental")
         val CUSTOM_CF_DOMAIN_ENABLED = booleanPreferencesKey("custom_cf_domain_enabled")
         val CUSTOM_CF_DOMAIN = stringPreferencesKey("custom_cf_domain")
+        val PERSONAL_CF_WORKER = stringPreferencesKey("personal_cf_worker")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val SECRET_KEY = stringPreferencesKey("secret_key")
         val LOG_SHOW_DEBUG = booleanPreferencesKey("log_show_debug")
@@ -87,6 +89,33 @@ class SettingsStore(private val context: Context) {
     val cfMediaExperimental: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_MEDIA_EXPERIMENTAL] ?: false }
     val customCfDomainEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false }
     val customCfDomain: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN] ?: "" }
+    data class WorkerConfiguration(
+        val domain: String, val cfEnabled: Boolean, val mediaEnabled: Boolean, val domains: String
+    )
+
+    val personalCfWorker: Flow<String> = context.dataStore.data.map { it[Keys.PERSONAL_CF_WORKER] ?: "" }
+
+    val workerConfiguration: Flow<WorkerConfiguration> = context.dataStore.data.map { prefs ->
+        val worker = prefs[Keys.PERSONAL_CF_WORKER].orEmpty()
+        val enabled = prefs[Keys.CFPROXY_ENABLED] ?: true
+        val custom = if (prefs[Keys.CUSTOM_CF_DOMAIN_ENABLED] == true)
+            prefs[Keys.CUSTOM_CF_DOMAIN].orEmpty() else ""
+        val domains = if (enabled) listOf(custom, worker).filter { it.isNotBlank() }.joinToString(",") else ""
+        WorkerConfiguration(worker, enabled, enabled && (prefs[Keys.CF_MEDIA_EXPERIMENTAL] ?: false), domains)
+    }.distinctUntilChanged()
+
+    suspend fun savePersonalCfWorker(domain: String) {
+        context.dataStore.edit {
+            it[Keys.PERSONAL_CF_WORKER] = domain
+            it[Keys.CFPROXY_ENABLED] = true
+            it[Keys.CF_MEDIA_EXPERIMENTAL] = true
+        }
+    }
+
+    suspend fun removePersonalCfWorker() {
+        context.dataStore.edit { it.remove(Keys.PERSONAL_CF_WORKER) }
+    }
+
     val autoStartOnBoot: Flow<Boolean> = context.dataStore.data.map { it[Keys.AUTO_START_ON_BOOT] ?: false }
     val secretKey: Flow<String> = context.dataStore.data.map { it[Keys.SECRET_KEY] ?: "" }
 

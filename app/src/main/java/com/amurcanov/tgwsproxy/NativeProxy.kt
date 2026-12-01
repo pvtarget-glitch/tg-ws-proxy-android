@@ -27,6 +27,7 @@ interface ProxyLibrary : Library {
     fun GetSecretWithPrefix(): Pointer?
     fun GetStats(): Pointer?
     fun ProbeRoutesJSON(): Pointer?
+    fun ProbeCfWorkerJSON(domain: String): Pointer?
     fun AutoDetectStrategy(): Pointer?
     fun ApplyStrategy(strategyId: String): Int
     fun ResetNetworkPools(): Int
@@ -125,6 +126,11 @@ object NativeProxy {
     /** WebSocket reachability only; does not establish media download health.
      * Call from Dispatchers.IO to keep the Android UI responsive.
      */
+    fun probeCfWorkerJson(domain: String): String? {
+        val ptr = ProxyLibrary.INSTANCE.ProbeCfWorkerJSON(domain) ?: return null
+        return try { ptr.getString(0) } finally { ProxyLibrary.INSTANCE.FreeString(ptr) }
+    }
+
     fun probeRoutesJson(): String? {
         val ptr = ProxyLibrary.INSTANCE.ProbeRoutesJSON() ?: return null
         return try { ptr.getString(0) } finally { ProxyLibrary.INSTANCE.FreeString(ptr) }

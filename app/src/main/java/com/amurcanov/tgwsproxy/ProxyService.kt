@@ -20,6 +20,8 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 import kotlin.time.Duration.Companion.milliseconds
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -269,6 +271,9 @@ class ProxyService : Service() {
         val mobileStrategyStatus: StateFlow<String> = _mobileStrategyStatus
         fun markManualStrategy(id: String) { _mobileStrategyStatus.value = "manual:$id" }
 
+        private val _appliedPersonalWorker = MutableStateFlow("")
+        val appliedPersonalWorker: StateFlow<String> = _appliedPersonalWorker
+
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning
         private val _isVerifiedRunning = MutableStateFlow(false)
@@ -282,6 +287,38 @@ class ProxyService : Service() {
         LogManager.startListening()
         createNotificationChannel()
         registerNetworkDiagnostics()
+        observePersonalWorkerConfiguration()
+    }
+
+    private fun observePersonalWorkerConfiguration() {
+        serviceScope.launch {
+            combine(SettingsStore(applicationContext).workerConfiguration, isRunning) { config, running ->
+                config to running
+            }.collectLatest { (config, running) ->
+                if (!running || stopInProgress) {
+                    _appliedPersonalWorker.value = ""
+                    return@collectLatest
+                }
+                // Do not touch the legacy configuration when no personal
+                // Worker has been installed or removed.
+                if (config.domain.isBlank() && _appliedPersonalWorker.value.isBlank()) return@collectLatest
+                try {
+                    NativeProxy.setCfProxyConfig(config.cfEnabled, true, config.domains)
+                    NativeProxy.setCfMediaEnabled(config.mediaEnabled)
+                    val refreshed = NativeProxy.networkChanged()
+                    if (refreshed == 0) {
+                        lastCfEnabled = config.cfEnabled
+                        lastCfMediaExperimental = config.mediaEnabled
+                        lastCfDomain = config.domains
+                        _appliedPersonalWorker.value =
+                            if (config.cfEnabled && config.mediaEnabled) config.domain else ""
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Personal Worker configuration failed", e)
+                    _appliedPersonalWorker.value = ""
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -652,6 +689,7 @@ class ProxyService : Service() {
     private fun updateRunningState(isRunning: Boolean) {
         _isRunning.value = isRunning
         if (!isRunning) {
+            _appliedPersonalWorker.value = ""
             _isVerifiedRunning.value = false
             mobileStrategyJob?.cancel()
             mobileStrategyJob = null
