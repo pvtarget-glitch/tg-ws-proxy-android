@@ -1662,8 +1662,11 @@ where
     let use_cf = CFPROXY_ENABLED.load(Ordering::Relaxed) && !is_test && !skip_cf && media_cf_allowed;
     let ws_path = ws_path_for(is_test);
     let secure_port = if DISABLE_SECURE.load(Ordering::Relaxed) { 80 } else { 443 };
-    let use_worker =
-        !worker_domains.is_empty() && !fallback_dst.is_empty() && !is_test && !skip_cf && media_cf_allowed;
+    // An explicitly selected CF strategy means the CF proxy, not the
+    // worker path. Preserve the worker-first behavior in automatic mode.
+    let use_worker = !(FORCE_CF_REGULAR.load(Ordering::Relaxed) && !is_media)
+        && !worker_domains.is_empty() && !fallback_dst.is_empty()
+        && !is_test && !skip_cf && media_cf_allowed;
     if skip_cf
         && !is_test
         && (CFPROXY_ENABLED.load(Ordering::Relaxed) || !worker_domains.is_empty())
@@ -2083,6 +2086,24 @@ async fn serve_core<R, W>(
     let dc_key = DcKey::new(dc, is_media, is_test_dc);
     let now = now_monotonic();
     let ws_path = ws_path_for(is_test_dc);
+
+    // Manual CF mode must actually route regular Telegram sessions through
+    // CF, instead of merely setting CFPROXY_ENABLED while direct WS still wins.
+    // Media remains on the original direct path unless Media CF is explicitly
+    // enabled by the existing settings.
+    if FORCE_CF_REGULAR.load(Ordering::Relaxed)
+        && CFPROXY_ENABLED.load(Ordering::Relaxed)
+        && !is_media && !is_test_dc
+    {
+        linfo!("ARCH STRATEGY event=force_cf dc={} media=false", dc);
+        let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
+        do_fallback(
+            pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
+            is_media, splitter_fb, &clt_decryptor, &clt_encryptor,
+            &tg_encryptor, &tg_decryptor, cancel_token,
+        ).await;
+        return;
+    }
 
     let target_opt = resolve_configured_target(dc, is_media);
     let dc_configured = target_opt.is_some();
