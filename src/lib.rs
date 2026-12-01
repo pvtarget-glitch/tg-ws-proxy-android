@@ -98,7 +98,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.6.0-rc3");
+    linfo!("Rust diagnostics build: 1.2.6.0-rc4");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -212,6 +212,7 @@ pub extern "C" fn StopProxy() -> c_int {
     media_cf::MEDIA_CF_GATE.reset();
     CF_MEDIA.store(false, Ordering::Relaxed);
     *UPSTREAM_SOCKS5.write() = None;
+    BUILTIN_DPI_PREFERENCE.store(0, Ordering::Relaxed);
     strategy_benchmark::reset_mobile_auto();
     proxy::set_ws_pool_fronting_first(true);
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -273,7 +274,7 @@ pub unsafe extern "C" fn ProbeCfWorkerJSON(c_domain: *const c_char) -> *mut c_ch
     CString::new(report).unwrap_or_default().into_raw()
 }
 
-/// User-initiated test of six transport strategies. This never changes the
+/// User-initiated test of eight transport strategies. This never changes the
 /// active transport or attempts to infer media delivery from an HTTP upgrade.
 #[unsafe(no_mangle)]
 pub extern "C" fn AutoDetectStrategy() -> *mut c_char {
@@ -294,6 +295,7 @@ pub unsafe extern "C" fn ApplyStrategy(c_id: *const c_char) -> c_int {
     let id = cstr_to_string(c_id);
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     if !strategy_benchmark::apply_strategy(&id) { return 0; }
+    BUILTIN_DPI_PREFERENCE.store(0, Ordering::Relaxed);
     if let Some(state) = guard.as_ref() {
         refresh_idle_pools(state.pools.clone(), state.cancel_tasks.clone());
     }
@@ -313,7 +315,6 @@ pub extern "C" fn SetMobileNetwork(v: c_int) {
 #[unsafe(no_mangle)]
 pub extern "C" fn AutoSelectMobileStrategy() -> *mut c_char {
     fn status(s: &str) -> *mut c_char { CString::new(s).unwrap_or_default().into_raw() }
-    if upstream_mode() != 0 { return status("upstream_selected"); }
     if !MOBILE_NETWORK.load(Ordering::SeqCst) { return status("not_mobile"); }
     if !strategy_benchmark::mobile_auto_available() { return status("manual_profile"); }
     if MOBILE_PROBE_RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
@@ -412,6 +413,15 @@ pub unsafe extern "C" fn SetCfProxyConfig(
             .write()
             .update_domains_list(&cfg.domains);
     }
+}
+
+/// Select the saved builtin transport preference before starting the proxy.
+#[unsafe(no_mangle)]
+pub extern "C" fn SetBuiltinDpiMode(mode: c_int) -> c_int {
+    let guard = state_cell().lock();
+    if guard.is_some() || !(0..=3).contains(&mode) { return 0; }
+    BUILTIN_DPI_PREFERENCE.store(mode, Ordering::Relaxed);
+    1
 }
 
 /// Set upstream routing while stopped. 0=off, 1=media, 2=all relay sessions.

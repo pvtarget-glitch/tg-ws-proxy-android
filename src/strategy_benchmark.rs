@@ -3,7 +3,7 @@
 //! Independent options: never mutate global network flags during probes.
 use crate::config::*;
 use crate::proxy::{resolve_configured_target, resolve_fallback_target, ws_domains};
-use crate::ws::{ws_connect_explicit, RawWebSocket, WsError};
+use crate::ws::{ws_connect_builtin_any, ws_connect_explicit, RawWebSocket, WsError};
 use crate::{linfo, lwarn};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -72,6 +72,8 @@ fn candidates() -> Vec<Candidate> {
         make_direct("direct_wss_split", "Direct WSS TLS split", true, true, None),
         make_direct("direct_ws_80", "Direct WS 80", false, true, None),
         make_direct("fronting_443", "SNI fronting 443", true, false, Some(FRONTING_SNI)),
+        make_direct("direct_dpi_multisplit", "Direct Multi-Split 443/80", true, true, None),
+        make_direct("direct_dpi_oob", "Direct Multi-Split + OOB 443/80", true, true, None),
         Candidate {
             id: "cf_tls_split", name: "Cloudflare TLS 443",
             host: cf.clone(), dial_ip: cf.clone(), secure: true,
@@ -86,6 +88,14 @@ fn candidates() -> Vec<Candidate> {
 }
 
 async fn dial_once(c: &Candidate, ip: &str) -> Result<RawWebSocket, WsError> {
+    let builtin = match c.id {
+        "direct_dpi_multisplit" => 2,
+        "direct_dpi_oob" => 3,
+        _ => 0,
+    };
+    if builtin != 0 {
+        return ws_connect_builtin_any(ip, &c.host, WS_PATH, DIAL_TIMEOUT, builtin).await;
+    }
     match tokio::time::timeout(
         DIAL_TIMEOUT,
         ws_connect_explicit(
@@ -140,9 +150,13 @@ async fn probe(c: Candidate) -> StrategyResult {
     }
 }
 
+fn builtin_id(id: &str) -> bool {
+    matches!(id, "direct_dpi_multisplit" | "direct_dpi_oob")
+}
+
 fn best_id(results: &[StrategyResult]) -> String {
     results.iter().filter(|r| r.ok)
-        .min_by_key(|r| r.latency_ms)
+        .min_by_key(|r| (!builtin_id(r.id), r.latency_ms))
         .map(|r| r.id.to_string())
         .unwrap_or_default()
 }
@@ -206,6 +220,8 @@ fn profile(id: &str) -> Option<Profile> {
         "direct_wss_split" => Some(direct(1)),
         "direct_ws_80" => Some(direct(2)),
         "fronting_443" => Some(direct(3)),
+        "direct_dpi_multisplit" => Some(direct(4)),
+        "direct_dpi_oob" => Some(direct(5)),
         "cf_tls_split" => Some(cf(true)),
         "cf_plain_80" => Some(cf(false)),
         _ => None,
@@ -244,6 +260,7 @@ static MOBILE_BASELINE: once_cell::sync::Lazy<parking_lot::Mutex<Option<(bool, b
     once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
 
 pub fn mobile_auto_available() -> bool {
+    if BUILTIN_DPI_PREFERENCE.load(Ordering::Relaxed) != 0 { return false; }
     let current = ACTIVE_STRATEGY_ID.read();
     current.as_str() == "automatic" || current.starts_with("auto:")
 }
@@ -271,7 +288,7 @@ pub fn mobile_candidate(report: &str) -> Option<String> {
         let p = profile(id)?;
         if p.force_cf && !cf_enabled { return None; }
         Some((row.get("latency_ms")?.as_u64()?, id))
-    }).min_by_key(|(latency, _)| *latency)
+    }).min_by_key(|(latency, id)| (!builtin_id(id), *latency))
         .and_then(|(_, id)| (id != current).then(|| id.to_owned()))
 }
 
@@ -308,12 +325,12 @@ pub fn apply_mobile_strategy(id: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn benchmark_lists_exactly_six_distinct_real_modes() {
+    fn benchmark_lists_exactly_eight_distinct_real_modes() {
         let modes = candidates();
-        assert_eq!(modes.len(), 6);
+        assert_eq!(modes.len(), 8);
         let ids: std::collections::HashSet<&str> =
             modes.iter().map(|p| p.id).collect();
-        assert_eq!(ids.len(), 6);
+        assert_eq!(ids.len(), 8);
         assert!(modes.iter().any(|c| c.id == "direct_ws_80" && !c.secure));
         assert!(modes.iter().any(|c| c.id == "direct_wss_split" && c.dpi_split));
         assert!(modes.iter().any(|c| c.id == "cf_tls_split" && c.cf));

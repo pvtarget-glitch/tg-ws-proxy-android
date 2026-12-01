@@ -204,7 +204,13 @@ fun SettingsTab(settingsStore: SettingsStore) {
 
         Spacer(modifier = Modifier.height(8.dp))
         
-        UpstreamSocks5Card(settingsStore, isRunning)
+        BuiltinDpiSettingsCard(settingsStore, isRunning)
+        Spacer(modifier = Modifier.height(12.dp))
+        var showAdvanced by rememberSaveable { mutableStateOf(false) }
+        OutlinedButton(onClick = { showAdvanced = !showAdvanced }, modifier = Modifier.fillMaxWidth()) {
+            Text(if (showAdvanced) "Для продвинутых ▲" else "Для продвинутых ▼")
+        }
+        if (showAdvanced) UpstreamSocks5Card(settingsStore, isRunning)
         Spacer(modifier = Modifier.height(12.dp))
 
         AppSectionCard {

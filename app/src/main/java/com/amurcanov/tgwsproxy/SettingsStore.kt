@@ -43,6 +43,7 @@ class SettingsStore(private val context: Context) {
         val CUSTOM_CF_DOMAIN = stringPreferencesKey("custom_cf_domain")
         val PERSONAL_CF_WORKER = stringPreferencesKey("personal_cf_worker")
         val UPSTREAM_MODE = intPreferencesKey("upstream_socks5_mode")
+        val BUILTIN_DPI_MODE = intPreferencesKey("builtin_dpi_mode")
         val UPSTREAM_ENDPOINT = stringPreferencesKey("upstream_socks5_endpoint")
         val UPSTREAM_USER = stringPreferencesKey("upstream_socks5_user")
         val UPSTREAM_PASSWORD = stringPreferencesKey("upstream_socks5_password")
@@ -93,6 +94,19 @@ class SettingsStore(private val context: Context) {
     val cfMediaExperimental: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_MEDIA_EXPERIMENTAL] ?: false }
     val customCfDomainEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false }
     val customCfDomain: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN] ?: "" }
+    val builtinDpiMode: Flow<Int> = context.dataStore.data.map { (it[Keys.BUILTIN_DPI_MODE] ?: 0).coerceIn(0, 3) }
+
+    suspend fun saveBuiltinDpiMode(mode: Int) {
+        require(mode in 0..3)
+        context.dataStore.edit {
+            it[Keys.BUILTIN_DPI_MODE] = mode
+            if (mode == 3) {
+                it[Keys.CFPROXY_ENABLED] = true
+                it[Keys.CF_MEDIA_EXPERIMENTAL] = true
+            }
+        }
+    }
+
     class UpstreamConfiguration(
         val mode: Int, val endpoint: String, val username: String, val password: String
     ) {

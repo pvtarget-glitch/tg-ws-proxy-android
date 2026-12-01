@@ -480,8 +480,8 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(if (runningBenchmark) "Проверяем 6 стратегий…"
-                                 else "Автоподбор стратегии (6 маршрутов)")
+                            Text(if (runningBenchmark) "Проверяем 8 стратегий…"
+                                 else "Автоподбор стратегии (8 маршрутов)")
                         }
 
                         if (isRunning && mobileStrategyStatus.isNotBlank()) {

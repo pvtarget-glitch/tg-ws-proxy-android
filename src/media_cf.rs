@@ -101,6 +101,9 @@ impl MediaCfGate {
     }
 
     pub fn route_available(&self, dc: i32, route: &str, now: f64) -> bool {
+        if route.strip_prefix("worker:").is_some_and(crate::config::is_personal_worker) {
+            return true;
+        }
         self.slots.lock().get(&dc)
             .and_then(|s| s.routes.get(route))
             .map_or(true, |r| now >= r.cooldown_until)
@@ -128,6 +131,11 @@ impl MediaCfPermit<'_> {
     pub fn record_route(&self, route: &str, now: f64, failed: bool) -> f64 {
         let mut slots = self.gate.slots.lock();
         if self.generation != self.gate.generation.load(Ordering::SeqCst) {
+            return 0.0;
+        }
+        // A personal Worker is not subject to the public media EOF heuristic.
+        // Explicit upstream rate limits and connection-level failures remain respected.
+        if route.strip_prefix("worker:").is_some_and(crate::config::is_personal_worker) {
             return 0.0;
         }
         if let Some(domain) = route.strip_prefix("cf:") {
