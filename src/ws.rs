@@ -977,7 +977,21 @@ pub async fn ws_connect_once_full(
     sni: Option<&str>,
     secure: bool,
 ) -> Result<RawWebSocket, WsError> {
-    ws_connect_inner(dial_addr, domain, path, timeout, sni, secure, false).await
+    ws_connect_explicit(dial_addr, domain, path, timeout, sni, secure, false).await
+}
+
+/// Probes each candidate with explicit settings, never changing global TLS,
+/// Cloudflare, or proxy flags while parallel tests are running.
+pub async fn ws_connect_explicit(
+    dial_addr: &str,
+    domain: &str,
+    path: &str,
+    timeout: Duration,
+    sni: Option<&str>,
+    secure: bool,
+    dpi_split: bool,
+) -> Result<RawWebSocket, WsError> {
+    ws_connect_inner(dial_addr, domain, path, timeout, sni, secure, dpi_split).await
 }
 
 /// Подключение для CF-прокси / CF-worker: явный режим (443 TLS или 80) и,
@@ -1164,9 +1178,9 @@ async fn ws_connect_direct_scheduled(
     };
     ldebug!("ARCH SCHED event=admitted class={} queued_ms={} free_global={}",
         purpose.label(), queued_at.elapsed().as_millis(), DIRECT_SCHEDULER.available_global());
-    // Retain RC4's known direct transport configuration (TLS), regardless
-    // of the independent CF transport default.
-    ws_connect_full_opts(ip, domain, path, timeout, sni, Some(true)).await
+    let mode = DIRECT_STRATEGY_MODE.load(Ordering::Relaxed);
+    let (secure, split, chosen_sni) = direct_route_options(mode, sni);
+    ws_connect_full_mode_opts(ip, domain, path, timeout, chosen_sni, secure, split).await
 }
 
 // wsConnect: пытается ip, при необходимости резолвит DoH
@@ -1179,6 +1193,15 @@ pub async fn ws_connect(
     ws_connect_full_opts(ip, domain, path, timeout, None, None).await
 }
 
+fn direct_route_options(mode: i32, requested_sni: Option<&str>) -> (bool, bool, Option<&str>) {
+    match mode {
+        1 => (true, true, requested_sni), // TLS split
+        2 => (false, false, None),         // real plain WS 80
+        3 => (true, false, Some(FRONTING_SNI)), // SNI fronting
+        _ => (true, false, requested_sni),
+    }
+}
+
 pub async fn ws_connect_full_opts(
     ip: &str,
     domain: &str,
@@ -1187,9 +1210,21 @@ pub async fn ws_connect_full_opts(
     sni: Option<&str>,
     secure_opt: Option<bool>,
 ) -> Result<RawWebSocket, WsError> {
+    let secure = secure_opt.unwrap_or(!DISABLE_SECURE.load(Ordering::Relaxed));
+    ws_connect_full_mode_opts(ip, domain, path, timeout, sni, secure, false).await
+}
+
+async fn ws_connect_full_mode_opts(
+    ip: &str,
+    domain: &str,
+    path: &str,
+    timeout: f64,
+    sni: Option<&str>,
+    secure: bool,
+    dpi_split: bool,
+) -> Result<RawWebSocket, WsError> {
     let path = if path.is_empty() { WS_PATH } else { path };
     let attempt_timeout = ws_connect_timeout(timeout);
-    let secure = secure_opt.unwrap_or(!DISABLE_SECURE.load(Ordering::Relaxed));
 
     let primary_addr = if ip.trim().is_empty() {
         domain.to_string()
@@ -1197,19 +1232,20 @@ pub async fn ws_connect_full_opts(
         ip.trim().to_string()
     };
 
-    match ws_connect_once_full(&primary_addr, domain, path, attempt_timeout, sni, secure).await {
+    match ws_connect_explicit(&primary_addr, domain, path, attempt_timeout, sni, secure, dpi_split).await {
         Ok(ws) => return Ok(ws),
         Err(e) => {
             if primary_addr == domain && primary_addr.parse::<IpAddr>().is_err() {
                 if let Some(resolved) = crate::cfproxy::resolve_doh(domain).await {
                     if !resolved.is_empty() && resolved != primary_addr {
-                        return ws_connect_once_full(
+                        return ws_connect_explicit(
                             &resolved,
                             domain,
                             path,
                             attempt_timeout,
                             sni,
                             secure,
+                            dpi_split,
                         )
                         .await;
                     }
@@ -1327,5 +1363,21 @@ mod ipv4_preferred_tests {
             Duration::from_secs(2), connect_tcp_ipv4_preferred("localhost", port)
         ).await.unwrap().unwrap();
         assert!(result.peer_addr().unwrap().is_ipv4());
+    }
+}
+
+#[cfg(test)]
+mod explicit_route_mode_tests {
+    use super::*;
+    #[test]
+    fn direct_route_flags_affect_actual_dial_settings() {
+        let (tls, split, _) = direct_route_options(0, None);
+        assert!(tls && !split);
+        let (tls, split, _) = direct_route_options(1, None);
+        assert!(tls && split);
+        let (tls, split, sni) = direct_route_options(2, Some("ignored.example"));
+        assert!(!tls && !split && sni.is_none());
+        let (tls, split, sni) = direct_route_options(3, None);
+        assert!(tls && !split && sni == Some(FRONTING_SNI));
     }
 }
