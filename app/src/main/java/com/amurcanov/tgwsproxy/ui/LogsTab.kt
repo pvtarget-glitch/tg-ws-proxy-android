@@ -7,7 +7,6 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -24,7 +23,6 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,7 +50,6 @@ import java.util.Locale
 fun LogsTab(settingsStore: SettingsStore) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
     val currentLogs by LogManager.logs.collectAsStateWithLifecycle()
     val journalStats by LogManager.journalStats.collectAsStateWithLifecycle()
     var pendingExport by remember { mutableStateOf<LogJournalSnapshot?>(null) }
@@ -203,6 +200,11 @@ fun LogsTab(settingsStore: SettingsStore) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            if (journalStats.collapsed > 0) {
+                Text("Повторы ошибок и предупреждений: " + journalStats.collapsed,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Text(
                 if (journalStats.truncated) stringResource(
                     com.amurcanov.tgwsproxy.R.string.log_archive_truncated,
@@ -214,13 +216,6 @@ fun LogsTab(settingsStore: SettingsStore) {
             )
         }
 
-        OutlinedButton(onClick = { showDiagnostics = !showDiagnostics },
-            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-            Text(stringResource(com.amurcanov.tgwsproxy.R.string.diag_title))
-        }
-        if (showDiagnostics) {
-            DiagnosticsPanel(onClose = { showDiagnostics = false })
-        } else {
         Row(
             modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -235,8 +230,7 @@ fun LogsTab(settingsStore: SettingsStore) {
                 scope.launch { settingsStore.saveLogFilters(false, false, false, !savedNull) }
             }
         }
-        val isDark = isSystemInDarkTheme()
-        val terminalBg = if (isDark) AppColors.terminalBgDark else AppColors.terminalBg
+        val terminalBg = MaterialTheme.colorScheme.surface
 
         Box(
             modifier = Modifier
@@ -256,7 +250,6 @@ fun LogsTab(settingsStore: SettingsStore) {
                     LogLine(entry)
                 }
             }
-        }
         }
     }
 }
@@ -293,11 +286,10 @@ private fun LogFilterChip(
 @Composable
 private fun LogLine(entry: LogEntry) {
     val color = when (entry.priority) {
-        6 -> AppColors.terminalRed
-        5 -> AppColors.terminalOrange
-        4 -> AppColors.terminalGreen
-        3 -> AppColors.terminalBlue
-        else -> AppColors.terminalText
+        6 -> MaterialTheme.colorScheme.error
+        5 -> MaterialTheme.colorScheme.tertiary
+        3 -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.onSurface
     }
 
     Row(
@@ -306,7 +298,7 @@ private fun LogLine(entry: LogEntry) {
     ) {
         // Count badge
         Surface(
-            color = AppColors.terminalCounter.copy(alpha = 0.2f),
+            color = MaterialTheme.colorScheme.secondaryContainer,
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
         ) {
@@ -315,8 +307,8 @@ private fun LogLine(entry: LogEntry) {
                 modifier = Modifier.padding(horizontal = 5.dp)
             ) {
                 Text(
-                    text = "${entry.count}",
-                    color = AppColors.terminalBlue,
+                    text = if (entry.count > 1) "x" + entry.count else "1",
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1
