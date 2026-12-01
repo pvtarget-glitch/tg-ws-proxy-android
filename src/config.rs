@@ -118,6 +118,15 @@ pub static PROXY_PROTOCOL: AtomicBool = AtomicBool::new(false);
 // CF-маршруты: автоматически пробовать второй режим (443 <-> 80), если основной
 // не отвечает, и резать первый пакет (ClientHello / HTTP Host) против DPI.
 pub static CF_AUTO_MODE: AtomicBool = AtomicBool::new(true);
+
+// Explicit route choices for user-initiated strategy tests. Default mode 0
+// preserves the proven direct WSS + automatic CF fallback behavior.
+// 0=normal WSS, 1=WSS fragmented TLS, 2=plain WS 80, 3=fronting TLS.
+// These affect *future* direct dials only; established sessions are preserved.
+pub static DIRECT_STRATEGY_MODE: AtomicI32 = AtomicI32::new(0);
+pub static FORCE_CF_REGULAR: AtomicBool = AtomicBool::new(false);
+pub static ACTIVE_STRATEGY_ID: Lazy<RwLock<String>> =
+    Lazy::new(|| RwLock::new("automatic".to_string()));
 pub static CF_DPI_SPLIT: AtomicBool = AtomicBool::new(true);
 
 // Медиа (файлы, фото, видео) через CF на Android не проходят: сервер закрывает
