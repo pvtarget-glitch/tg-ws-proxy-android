@@ -12,8 +12,8 @@ android {
     defaultConfig {
         applicationId = "com.amurcanov.tgwsproxy"
         targetSdk = 35
-        versionCode = 148
-        versionName = "1.2.5.4-neteval"
+        versionCode = 149
+        versionName = "1.2.5.5-autostrategy"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
