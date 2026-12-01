@@ -125,6 +125,7 @@ pub static CF_AUTO_MODE: AtomicBool = AtomicBool::new(true);
 // These affect *future* direct dials only; established sessions are preserved.
 pub static DIRECT_STRATEGY_MODE: AtomicI32 = AtomicI32::new(0);
 pub static FORCE_CF_REGULAR: AtomicBool = AtomicBool::new(false);
+pub static MANUAL_DIRECT_SELECTED: AtomicBool = AtomicBool::new(false);
 pub static ACTIVE_STRATEGY_ID: Lazy<RwLock<String>> =
     Lazy::new(|| RwLock::new("automatic".to_string()));
 pub static CF_DPI_SPLIT: AtomicBool = AtomicBool::new(true);
