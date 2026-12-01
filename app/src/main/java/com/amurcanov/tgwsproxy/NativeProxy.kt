@@ -25,6 +25,9 @@ interface ProxyLibrary : Library {
     fun GetSecretWithPrefix(): Pointer?
     fun GetStats(): Pointer?
     fun ProbeRoutesJSON(): Pointer?
+    fun AutoDetectStrategy(): Pointer?
+    fun ApplyStrategy(strategyId: String): Int
+    fun ResetNetworkPools(): Int
     fun FreeString(p: Pointer)
 }
 
@@ -40,6 +43,18 @@ object NativeProxy {
     fun networkChanged(): Int {
         return ProxyLibrary.INSTANCE.NetworkChanged()
     }
+
+    fun resetNetworkPools(): Int = ProxyLibrary.INSTANCE.ResetNetworkPools()
+
+    /** Six independent WebSocket-PONG checks; never auto-applies the winner. */
+    fun autoDetectStrategy(): String? {
+        val ptr = ProxyLibrary.INSTANCE.AutoDetectStrategy() ?: return null
+        return try { ptr.getString(0) } finally { ProxyLibrary.INSTANCE.FreeString(ptr) }
+    }
+
+    /** Manually apply one known transport profile; 1=success, 0=invalid. */
+    fun applyStrategy(id: String): Boolean =
+        ProxyLibrary.INSTANCE.ApplyStrategy(id) == 1
 
     fun setPoolSize(size: Int) {
         ProxyLibrary.INSTANCE.SetPoolSize(size)
