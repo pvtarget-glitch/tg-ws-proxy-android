@@ -12,6 +12,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,11 +39,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.amurcanov.tgwsproxy.BuildConfig
+import com.amurcanov.tgwsproxy.NativeProxy
 import com.amurcanov.tgwsproxy.ProxyController
 import com.amurcanov.tgwsproxy.ProxyService
 import com.amurcanov.tgwsproxy.SettingsStore
 import com.amurcanov.tgwsproxy.R
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 @Composable
 fun ConnectionTab(settingsStore: SettingsStore) {
@@ -59,6 +65,8 @@ fun ConnectionTab(settingsStore: SettingsStore) {
     val savedSecretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
 
     val scope = rememberCoroutineScope()
+    var probingRoutes by remember { mutableStateOf(false) }
+    var routeProbeReport by remember { mutableStateOf<String?>(null) }
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
 
     if (!isReady || savedSecretKey == "LOADING") {
@@ -150,6 +158,22 @@ fun ConnectionTab(settingsStore: SettingsStore) {
         },
         label = "connection_status_color"
     )
+
+    if (routeProbeReport != null) {
+        AlertDialog(
+            onDismissRequest = { routeProbeReport = null },
+            title = { Text("Проверка маршрутов") },
+            text = {
+                Text(
+                    routeProbeReport.orEmpty(),
+                    modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { routeProbeReport = null }) { Text("Закрыть") }
+            }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -282,6 +306,51 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                                 selected = applyMode == "link",
                                 modifier = Modifier.weight(1f).height(48.dp)
                             ) { applyMode = "link" }
+                        }
+
+                        OutlinedButton(
+                            enabled = isRunning && !probingRoutes,
+                            onClick = {
+                                if (probingRoutes) return@OutlinedButton
+                                probingRoutes = true
+                                scope.launch {
+                                    routeProbeReport = try {
+                                        val raw = withContext(Dispatchers.IO) { NativeProxy.probeRoutesJson() }
+                                        if (raw.isNullOrBlank()) {
+                                            "Не удалось получить результаты нативной диагностики."
+                                        } else {
+                                            val root = JSONObject(raw)
+                                            val rows = root.optJSONArray("results")
+                                            buildString {
+                                                appendLine("Проверяется только WebSocket-рукопожатие.")
+                                                appendLine("Загрузка медиа этим тестом не подтверждается.")
+                                                appendLine()
+                                                if (rows == null || rows.length() == 0) {
+                                                    appendLine("Нет доступных маршрутов для проверки.")
+                                                } else {
+                                                    for (index in 0 until rows.length()) {
+                                                        val row = rows.optJSONObject(index) ?: continue
+                                                        val name = row.optString("id", "route")
+                                                        val success = row.optBoolean("ok", false)
+                                                        val ms = row.optLong("elapsed_ms", 0)
+                                                        appendLine("${if (success) "✓" else "✕"} $name — ${ms} мс")
+                                                        if (!success) {
+                                                            appendLine("  ${row.optString("detail", "unknown")}")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } catch (e: Exception) {
+                                        "Ошибка диагностики: ${e.javaClass.simpleName}"
+                                    } finally {
+                                        probingRoutes = false
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (probingRoutes) "Проверка маршрутов…" else "Проверить маршруты (Wi-Fi / LTE)")
                         }
 
                         ProxyStatusPanel(
