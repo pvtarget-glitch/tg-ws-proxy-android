@@ -65,11 +65,11 @@
     <string name="update_check_failed_known">Could not check. Last known version: %1$s</string>
     <string name="update_check_failed">Could not check for updates</string>
     <string name="update_already_latest">You already have the latest version: %1$s</string>
-    <string name="about_project">About the project</string>
-    <string name="android_author">Android version author</string>
-    <string name="android_author_subtitle">GitHub profile amurcanov</string>
-    <string name="android_fork_repo">Android fork repository</string>
-    <string name="android_fork_repo_subtitle">Source code and releases for this app</string>
+    <string name="about_project">About / acknowledgements</string>
+    <string name="android_author">Original Android port</string>
+    <string name="android_author_subtitle">amurcanov/tg-ws-proxy-android</string>
+    <string name="android_fork_repo">Project repository</string>
+    <string name="android_fork_repo_subtitle">pvtarget-glitch/tg-ws-proxy-android</string>
     <string name="original_tg_ws_proxy">Original tg-ws-proxy</string>
     <string name="original_tg_ws_proxy_subtitle">Original idea and upstream by Flowseal</string>
     <string name="useful_material">Useful material</string>
@@ -112,7 +112,7 @@
     <string name="update_new_tag_title">New tag found</string>
     <string name="update_available_title">Update available</string>
     <string name="update_new_tag_description">GitHub has a newer tag %1$s. It looks like the published release has not caught up yet.</string>
-    <string name="update_available_description">A new app version %1$s is out. You can open the release page and update manually.</string>
+    <string name="update_available_description">Version %1$s is available. Download the matching APK and confirm installation in Android.</string>
     <string name="update_action">Update</string>
     <string name="later">Later</string>
     <string name="background_request_failed">Could not request background work</string>
@@ -147,4 +147,15 @@
     <string name="diag_export">Export JSON report</string>
     <string name="diag_saved">Network diagnostic JSON saved</string>
     <string name="diag_back">Back to log</string>
+    <string name="update_download_install">Download and install update</string>
+    <string name="update_downloading">Downloading update</string>
+    <string name="update_download_progress">Downloading: %1$d%%</string>
+    <string name="update_ready">APK verified. Tap Install to continue.</string>
+    <string name="update_install_permission">APK verified. Android requires permission to install from this app. If your device policy disallows it, installation cannot continue.</string>
+    <string name="update_open_permission">Open Android installation permissions</string>
+    <string name="update_install_now">Install update</string>
+    <string name="update_install_failed">Android could not open the installer. Check device restrictions.</string>
+    <string name="update_download_failed">Download or verification failed. Check your connection and the APK signing key.</string>
+    <string name="update_release_page">Open release page</string>
+    <string name="update_no_compatible_apk">No compatible APK is available for this device.</string>
 </resources>
