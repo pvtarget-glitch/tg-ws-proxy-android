@@ -190,7 +190,8 @@ jobs:
           (github.event_name == 'workflow_dispatch' &&
            github.event.inputs.make_release == 'true') ||
           github.ref == 'refs/heads/release/v1.2.5.1-log-export' ||
-          github.ref == 'refs/heads/experiment/v1.2.5.2-diag' }}
+          github.ref == 'refs/heads/experiment/v1.2.5.2-diag' ||
+          github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' }}
     permissions:
       contents: write
     steps:
@@ -202,7 +203,7 @@ jobs:
 
       - name: Release notes for this version
         env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || github.event.inputs.version }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || github.event.inputs.version }}
         run: |
           f="src/.github/release-notes/${TAG}.md"
           if [ -f "$f" ]; then
@@ -221,13 +222,13 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || github.event.inputs.version }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || github.event.inputs.version }}
           target_commitish: ${{ github.sha }}
-          name: TG WS Proxy Android ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || github.event.inputs.version }} (unofficial)
+          name: TG WS Proxy Android ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || github.event.inputs.version }} (unofficial)
           body_path: release-notes.md
           files: dist/*
           draft: false
-          prerelease: ${{ github.ref == 'refs/heads/experiment/v1.2.5.2-diag' }}
-          make_latest: ${{ github.ref != 'refs/heads/experiment/v1.2.5.2-diag' }}
+          prerelease: ${{ github.ref == 'refs/heads/experiment/v1.2.5.2-diag' || github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' }}
+          make_latest: ${{ github.ref != 'refs/heads/experiment/v1.2.5.2-diag' && github.ref != 'refs/heads/experiment/v1.2.5.4-network-eval' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
