@@ -946,8 +946,10 @@ pub struct BridgeOutcome {
     pub close_reason: String,
 }
 
-// Tracks the oldest upload since the most recent upstream data message.
-// A downstream message during a send must not arm a stale watchdog.
+// Track the most recent successful upload awaiting upstream data.
+// A new successful upload renews the deadline; a downstream message
+// clears it and invalidates any concurrent send's stale generation.
+const CHAT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(25);
 #[derive(Default)]
 struct ChatResponseWatch {
     generation: u64,
@@ -955,7 +957,7 @@ struct ChatResponseWatch {
 }
 impl ChatResponseWatch {
     fn sent(&mut self, generation: u64, now: std::time::Instant) {
-        if self.generation == generation && self.pending_since.is_none() {
+        if self.generation == generation {
             self.pending_since = Some(now);
         }
     }
@@ -964,27 +966,31 @@ impl ChatResponseWatch {
         self.pending_since = None;
     }
     fn expired(&self, now: std::time::Instant) -> bool {
-        self.pending_since.is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_secs(5))
+        self.pending_since.is_some_and(|since| now.saturating_duration_since(since) >= CHAT_RESPONSE_TIMEOUT)
     }
 }
 #[cfg(test)]
 mod chat_response_watch_tests {
     use super::*;
     #[test]
-    fn only_outstanding_upload_ages_and_new_upload_does_not_extend_deadline() {
+    fn outstanding_upload_deadline_renews_on_successful_send_and_clears_on_receive() {
         let start = std::time::Instant::now();
         let mut w = ChatResponseWatch::default();
         assert!(!w.expired(start + Duration::from_secs(60)));
         w.sent(w.generation, start);
-        w.sent(w.generation, start + Duration::from_secs(4));
-        assert!(!w.expired(start + Duration::from_millis(4999)));
-        assert!(w.expired(start + Duration::from_secs(5)));
+        assert!(!w.expired(start + Duration::from_millis(24_999)));
+        assert!(w.expired(start + Duration::from_secs(25)));
+        w.sent(w.generation, start + Duration::from_secs(20));
+        assert!(!w.expired(start + Duration::from_secs(25)));
+        assert!(!w.expired(start + Duration::from_millis(44_999)));
+        assert!(w.expired(start + Duration::from_secs(45)));
         let old = w.generation;
         w.received();
-        w.sent(old, start + Duration::from_secs(6));
-        assert!(!w.expired(start + Duration::from_secs(60)));
-        w.sent(w.generation, start + Duration::from_secs(6));
-        assert!(w.expired(start + Duration::from_secs(11)));
+        w.sent(old, start + Duration::from_secs(46));
+        assert!(!w.expired(start + Duration::from_secs(120)));
+        w.sent(w.generation, start + Duration::from_secs(46));
+        assert!(!w.expired(start + Duration::from_millis(70_999)));
+        assert!(w.expired(start + Duration::from_secs(71)));
     }
 }
 
@@ -1260,7 +1266,7 @@ where
         let up_r = close_reason_up.lock().await.clone();
         let down_r = close_reason_down.lock().await.clone();
         if stalled.load(Ordering::Relaxed) {
-            "upstream: chat_response_timeout_5s".to_string()
+            "upstream: chat_response_timeout_25s".to_string()
         } else if !down_r.is_empty() {
             down_r
         } else if !up_r.is_empty() {
