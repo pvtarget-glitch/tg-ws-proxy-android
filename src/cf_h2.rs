@@ -1,7 +1,7 @@
 //! Experimental packet-oriented HTTP media transport. Inspired by the
-//! Flowseal cf_h2 transport design, but uses the existing locked reqwest
-//! HTTP/1.1 client. This is not the upstream CF Proxy HTTP/2 implementation.
-//! Probe the actual configured upstream before sending client payload. No replay or redirects.
+//! Flowseal cf_h2 transport design, with a shared HTTP/2 TLS client.
+//! Only retry connection establishment failures, never ambiguous POST timeouts.
+//! The Worker-to-Telegram fetch remains a separate upstream hop.
 use crate::config::{DC_OVERRIDES, PROTO_TAG_ABRIDGED, PROTO_TAG_SECURE, STATS};
 use crate::crypto::TrackedStream;
 use crate::{ldebug, linfo};
@@ -16,15 +16,16 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_PACKET: usize = 4 * 1024 * 1024;
 const MAX_PENDING: usize = 4;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 static REQUEST_LANES: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(12)));
 static CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
     reqwest::Client::builder()
         .https_only(true).no_proxy()
+        .http2_prior_knowledge()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(3))
         .timeout(REQUEST_TIMEOUT)
-        .pool_max_idle_per_host(4)
+        .pool_max_idle_per_host(1)
         .build().ok()
 });
 
@@ -69,6 +70,7 @@ async fn probe_url(client: &reqwest::Client, domain: &str, url: &reqwest::Url)
     -> Result<(), String> {
     let response = client.head(url.clone()).timeout(Duration::from_secs(5))
         .send().await.map_err(|e| if e.is_timeout() { "head_timeout" } else { "head_connect" }.to_string())?;
+    if response.version() != reqwest::Version::HTTP_2 { return Err("head_http_version_not_h2".into()); }
     let status = response.status().as_u16();
     if status == 429 { mark_429(domain, &response); }
     let marker = response.headers().get("x-worker-media-transport")
@@ -183,12 +185,32 @@ async fn post(client: reqwest::Client, url: reqwest::Url, domain: String, body: 
     if crate::cfproxy::cfproxy_429_cooldown_remaining(&domain) > Duration::ZERO {
         return Err("http_429_cooldown".into());
     }
-    let mut response = client.post(url)
-        .header("Content-Type", "application/octet-stream")
-        .header("Accept-Encoding", "identity")
-        .body(body).send().await.map_err(|e| {
-            if e.is_timeout() { "http_timeout".to_string() } else { "http_connect_or_write".to_string() }
-        })?;
+    // One deadline for the original request, a connection-only retry,
+    // and reading the complete response. Never replay a possibly sent body.
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let mut attempt = 0;
+    let mut response = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() { return Err("http_timeout".into()); }
+        let request = client.post(url.clone())
+            .header("Content-Type", "application/octet-stream")
+            .header("Accept-Encoding", "identity")
+            .timeout(remaining)
+            .body(body.clone());
+        match tokio::time::timeout_at(deadline, request.send()).await {
+            Ok(Ok(response)) => break response,
+            Ok(Err(e)) if e.is_connect() && attempt == 0 => {
+                if crate::cfproxy::cfproxy_429_cooldown_remaining(&domain) > Duration::ZERO {
+                    return Err("http_429_cooldown".into());
+                }
+                attempt += 1;
+                ldebug!("ARCH HTTP_MEDIA event=retry_connect attempt={}", attempt);
+            }
+            Ok(Err(e)) => return Err(if e.is_timeout() { "http_timeout" } else { "http_connect_or_write" }.into()),
+            Err(_) => return Err("http_timeout".into()),
+        }
+    };
+    if response.version() != reqwest::Version::HTTP_2 { return Err("post_http_version_not_h2".into()); }
     let status = response.status().as_u16();
     if status == 429 { mark_429(&domain, &response); }
     let source = match response.headers().get("x-worker-result-source").and_then(|v| v.to_str().ok()) {
@@ -196,7 +218,7 @@ async fn post(client: reqwest::Client, url: reqwest::Url, domain: String, body: 
         Some("worker") => "worker",
         _ => "unknown",
     };
-    ldebug!("ARCH HTTP_MEDIA event=http_status status={} source={}", status, source);
+    ldebug!("ARCH HTTP_MEDIA event=http_status status={} source={} version=h2", status, source);
     if status != 200 {
         // Match upstream's native transport-error delivery; never treat
         // an HTTP failure as a successful media payload.
@@ -212,7 +234,9 @@ async fn post(client: reqwest::Client, url: reqwest::Url, domain: String, body: 
         return Err("response_too_large".into());
     }
     let mut out = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "http_read".to_string())? {
+    while let Some(chunk) = tokio::time::timeout_at(deadline, response.chunk())
+        .await.map_err(|_| "http_timeout".to_string())?
+        .map_err(|e| if e.is_timeout() { "http_timeout".to_string() } else { "http_read".to_string() })? {
         if chunk.len() > MAX_PACKET - out.len() { return Err("response_too_large".into()); }
         out.extend_from_slice(&chunk);
     }
@@ -265,7 +289,7 @@ pub async fn bridge<R, W>(
         ldebug!("ARCH HTTP_MEDIA event=route_unavailable dc={} reason={}", dc, failure);
         return;
     };
-    linfo!("ARCH HTTP_MEDIA event=start dc={} transport={} port={} max_pending={}", dc,
+    linfo!("ARCH HTTP_MEDIA event=start dc={} transport={} port={} version=h2 max_pending={}", dc,
         url.scheme(), url.port_or_known_default().unwrap_or(0), MAX_PENDING);
     STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
     let per_session = Arc::new(Semaphore::new(MAX_PENDING));

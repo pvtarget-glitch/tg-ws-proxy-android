@@ -946,6 +946,48 @@ pub struct BridgeOutcome {
     pub close_reason: String,
 }
 
+// Tracks the oldest upload since the most recent upstream data message.
+// A downstream message during a send must not arm a stale watchdog.
+#[derive(Default)]
+struct ChatResponseWatch {
+    generation: u64,
+    pending_since: Option<std::time::Instant>,
+}
+impl ChatResponseWatch {
+    fn sent(&mut self, generation: u64, now: std::time::Instant) {
+        if self.generation == generation && self.pending_since.is_none() {
+            self.pending_since = Some(now);
+        }
+    }
+    fn received(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending_since = None;
+    }
+    fn expired(&self, now: std::time::Instant) -> bool {
+        self.pending_since.is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_secs(5))
+    }
+}
+#[cfg(test)]
+mod chat_response_watch_tests {
+    use super::*;
+    #[test]
+    fn only_outstanding_upload_ages_and_new_upload_does_not_extend_deadline() {
+        let start = std::time::Instant::now();
+        let mut w = ChatResponseWatch::default();
+        assert!(!w.expired(start + Duration::from_secs(60)));
+        w.sent(w.generation, start);
+        w.sent(w.generation, start + Duration::from_secs(4));
+        assert!(!w.expired(start + Duration::from_millis(4999)));
+        assert!(w.expired(start + Duration::from_secs(5)));
+        let old = w.generation;
+        w.received();
+        w.sent(old, start + Duration::from_secs(6));
+        assert!(!w.expired(start + Duration::from_secs(60)));
+        w.sent(w.generation, start + Duration::from_secs(6));
+        assert!(w.expired(start + Duration::from_secs(11)));
+    }
+}
+
 pub async fn bridge_ws<R, W>(
     conn_read: R,
     conn_write: W,
@@ -972,13 +1014,41 @@ where
     }
     let ws = Arc::new(ws);
     let last_activity = Arc::new(Mutex::new(std::time::Instant::now()));
-    let cancel = Arc::new(tokio::sync::Notify::new());
+    // Sticky cancellation: unlike Notify, an event cannot be lost while
+    // the peer task is in a write or between reads.
+    let cancel = CancellationToken::new();
+    let pending_chat = Arc::new(Mutex::new(ChatResponseWatch::default()));
+    let stalled = Arc::new(AtomicBool::new(false));
+    let watch_chat = !is_media;
     let start = now_monotonic();
     let first_up_ms = Arc::new(AtomicU64::new(0));
     let first_down_ms = Arc::new(AtomicU64::new(0));
 
     let mut conn_read = conn_read;
     let mut conn_write = conn_write;
+
+    // Watch only chat sessions with successfully sent bytes outstanding.
+    // An idle connection with no upload never triggers this heuristic.
+    let watch_pending = pending_chat.clone();
+    let watch_cancel = cancel.clone();
+    let watch_stalled = stalled.clone();
+    let watchdog = tokio::spawn(async move {
+        if !watch_chat { return; }
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                _ = watch_cancel.cancelled() => return,
+                _ = tick.tick() => {
+                    let state = watch_pending.lock().await;
+                    if state.expired(std::time::Instant::now()) {
+                        watch_stalled.store(true, Ordering::Relaxed);
+                        watch_cancel.cancel();
+                        return;
+                    }
+                }
+            }
+        }
+    });
 
     // ping keepalive (мобильное улучшение поверх оригинала).
     let ws_ping = ws.clone();
@@ -996,13 +1066,13 @@ where
         loop {
             tokio::select! {
                 _ = cancel_token_ping.cancelled() => return,
-                _ = cancel_ping.notified() => return,
+                _ = cancel_ping.cancelled() => return,
                 _ = interval.tick() => {
                     let idle = la_ping.lock().await.elapsed();
                     if idle >= BRIDGE_PING_IDLE && last_ping.elapsed() >= BRIDGE_PING_IDLE {
                         last_ping = tokio::time::Instant::now();
                         if ws_ping.send_ping().await.is_err() {
-                            cancel_ping.notify_waiters();
+                            cancel_ping.cancel();
                             return;
                         }
                     }
@@ -1023,12 +1093,13 @@ where
     let first_up_c = first_up_ms.clone();
     let close_reason_up = Arc::new(Mutex::new(String::new()));
     let close_reason_up_c = close_reason_up.clone();
+    let pending_up = pending_chat.clone();
     let up_task = tokio::spawn(async move {
         let mut buf = vec![0u8; WS_BRIDGE_CHUNK_SIZE];
         loop {
             let read_res = tokio::select! {
                 _ = cancel_token_up.cancelled() => break,
-                _ = cancel_up.notified() => break,
+                _ = cancel_up.cancelled() => break,
                 r = tokio::time::timeout(BRIDGE_READ_TIMEOUT, conn_read.read(&mut buf)) => r,
             };
             let n = match read_res {
@@ -1074,26 +1145,28 @@ where
             clt_dec.xor(chunk);
             tg_enc.xor(chunk);
 
-            let send_err = {
-                if let Some(sp) = splitter.as_mut() {
-                    let parts = sp.split(chunk);
-                    if parts.len() > 1 {
-                        ws_up.send_batch(&parts).await.is_err()
-                    } else if parts.len() == 1 {
-                        ws_up.send(&parts[0]).await.is_err()
-                    } else {
-                        false
-                    }
+            let generation = if watch_chat { pending_up.lock().await.generation } else { 0 };
+            let (send_err, sent) = if let Some(sp) = splitter.as_mut() {
+                let parts = sp.split(chunk);
+                if parts.len() > 1 {
+                    (ws_up.send_batch(&parts).await.is_err(), true)
+                } else if parts.len() == 1 {
+                    (ws_up.send(&parts[0]).await.is_err(), true)
                 } else {
-                    ws_up.send(chunk).await.is_err()
+                    (false, false)
                 }
+            } else {
+                (ws_up.send(chunk).await.is_err(), true)
             };
             if send_err {
                 *close_reason_up_c.lock().await = "upstream: send_failed".to_string();
                 break;
             }
+            if watch_chat && sent {
+                pending_up.lock().await.sent(generation, std::time::Instant::now());
+            }
         }
-        cancel_up.notify_waiters();
+        cancel_up.cancel();
     });
 
     // down: ws -> client
@@ -1108,11 +1181,12 @@ where
     let first_down_c = first_down_ms.clone();
     let close_reason_down = Arc::new(Mutex::new(String::new()));
     let close_reason_down_c = close_reason_down.clone();
+    let pending_down = pending_chat.clone();
     let down_task = tokio::spawn(async move {
         loop {
             let recv_res = tokio::select! {
                 _ = cancel_token_down.cancelled() => break,
-                _ = cancel_down.notified() => break,
+                _ = cancel_down.cancelled() => break,
                 r = ws_down.recv_with_timeout(BRIDGE_READ_TIMEOUT) => r,
             };
             let mut data = match recv_res {
@@ -1140,6 +1214,9 @@ where
                     break;
                 }
             };
+            if watch_chat {
+                pending_down.lock().await.received();
+            }
             first_down_c.compare_exchange(0, ((now_monotonic() - start) * 1000.0).max(1.0) as u64,
                 Ordering::Relaxed, Ordering::Relaxed).ok();
             let n = data.len();
@@ -1160,18 +1237,31 @@ where
                 break;
             }
         }
-        cancel_down.notify_waiters();
+        cancel_down.cancel();
     });
 
+    // A stalled write cannot keep the opposite half alive. Drop both
+    // local halves before closing upstream so the client sees disconnect.
+    tokio::select! {
+        _ = cancel.cancelled() => {},
+        _ = cancel_token.cancelled() => {},
+    }
+    cancel.cancel();
+    up_task.abort();
+    down_task.abort();
+    ping_task.abort();
+    watchdog.abort();
     let _ = up_task.await;
     let _ = down_task.await;
-    cancel.notify_waiters();
-    ping_task.abort();
+    let _ = ping_task.await;
+    let _ = watchdog.await;
 
     let close_reason = {
         let up_r = close_reason_up.lock().await.clone();
         let down_r = close_reason_down.lock().await.clone();
-        if !down_r.is_empty() {
+        if stalled.load(Ordering::Relaxed) {
+            "upstream: chat_response_timeout_5s".to_string()
+        } else if !down_r.is_empty() {
             down_r
         } else if !up_r.is_empty() {
             up_r
@@ -1211,7 +1301,7 @@ where
         up_bytes.load(Ordering::Relaxed), down_bytes.load(Ordering::Relaxed),
         up_packets.load(Ordering::Relaxed), down_packets.load(Ordering::Relaxed),
         down_bytes.load(Ordering::Relaxed) as f64 / elapsed.max(0.001));
-    ws.close().await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
     BridgeOutcome {
         elapsed,
         down_bytes: down_bytes.load(Ordering::Relaxed),
