@@ -1,0 +1,268 @@
+//! Experimental packet-oriented HTTP media transport. Inspired by the
+//! Flowseal cf_h2 transport design, but uses the existing locked reqwest
+//! HTTP/1.1 client. No automatic replay, no plaintext HTTP, no redirects.
+use crate::config::{DC_OVERRIDES, PROTO_TAG_ABRIDGED, PROTO_TAG_SECURE, STATS};
+use crate::crypto::TrackedStream;
+use crate::{linfo, lwarn};
+use once_cell::sync::Lazy;
+use std::io;
+use std::sync::{Arc, atomic::Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, Semaphore, OwnedSemaphorePermit};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+const MAX_PACKET: usize = 4 * 1024 * 1024;
+const MAX_PENDING: usize = 4;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
+static REQUEST_LANES: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(12)));
+static CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .https_only(true).no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(REQUEST_TIMEOUT)
+        .pool_max_idle_per_host(4)
+        .build().ok()
+});
+
+fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid MTProto frame") }
+
+fn endpoint(domain: &str, dc: i32) -> Option<reqwest::Url> {
+    let dc = DC_OVERRIDES.get(&dc).copied().unwrap_or(dc);
+    if !(1..=5).contains(&dc) || domain.is_empty() || domain.len() > 253
+        || !domain.split('.').all(|l| !l.is_empty() && l.len() <= 63
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')) {
+        return None;
+    }
+    let url = reqwest::Url::parse(&format!("https://{domain}/kws{dc}-1/apiw1")).ok()?;
+    (url.host_str() == Some(domain)).then_some(url)
+}
+
+/// Verifies that the new template exposes its media route, not a Telegram
+/// media download. No session payload or credentials are sent.
+pub async fn probe(domain: &str, dc: i32) -> (bool, String, u64) {
+    let started = std::time::Instant::now();
+    let result = async {
+        let url = endpoint(domain, dc).ok_or("invalid_endpoint")?;
+        let client = CLIENT.as_ref().ok_or("client_unavailable")?;
+        let response = client.head(url).timeout(Duration::from_secs(5)).send().await
+            .map_err(|_| "head_failed")?;
+        if response.status().as_u16() == 204 &&
+            response.headers().get("x-worker-media-transport")
+                .and_then(|v| v.to_str().ok()) == Some("http-post-v1") {
+            Ok("http_204_template_only")
+        } else { Err("worker_template_not_verified") }
+    }.await;
+    let ms = started.elapsed().as_millis() as u64;
+    match result { Ok(s) => (true, s.into(), ms), Err(s) => (false, s.into(), ms) }
+}
+
+async fn read_clear<R: AsyncReadExt + Unpin>(
+    reader: &mut R, crypto: &mut TrackedStream, count: usize
+) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; count];
+    reader.read_exact(&mut bytes).await?;
+    crypto.xor(&mut bytes);
+    Ok(bytes)
+}
+
+async fn read_packet<R: AsyncReadExt + Unpin>(
+    reader: &mut R, crypto: &mut TrackedStream, proto: u32
+) -> io::Result<(Vec<u8>, bool)> {
+    let (length, quick) = if proto == PROTO_TAG_ABRIDGED {
+        let first = read_clear(reader, crypto, 1).await?[0];
+        let words = if first & 127 == 127 {
+            let b = read_clear(reader, crypto, 3).await?;
+            u32::from_le_bytes([b[0], b[1], b[2], 0])
+        } else { u32::from(first & 127) };
+        (words as usize * 4, first & 128 != 0)
+    } else {
+        let b = read_clear(reader, crypto, 4).await?;
+        let n = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        ((n & 0x7fff_ffff) as usize, n & 0x8000_0000 != 0)
+    };
+    let padding_limit = if proto == PROTO_TAG_SECURE { 256 } else { 0 };
+    if length < 24 || length > MAX_PACKET + padding_limit { return Err(invalid()); }
+    let mut packet = read_clear(reader, crypto, length).await?;
+    if proto == PROTO_TAG_SECURE {
+        let unencrypted = packet[..8].iter().all(|b| *b == 0);
+        let (actual, max_pad) = if unencrypted {
+            let size = u32::from_le_bytes(packet[16..20].try_into().map_err(|_| invalid())?) as usize;
+            (20usize.checked_add(size).ok_or_else(invalid)?, 256)
+        } else { (24 + (length - 24) / 16 * 16, 15) };
+        if actual < 24 || actual > length || length - actual > max_pad { return Err(invalid()); }
+        packet.truncate(actual);
+    }
+    if packet.len() > MAX_PACKET || packet.len() % 4 != 0 { return Err(invalid()); }
+    Ok((packet, quick))
+}
+
+fn frame_reply(body: &[u8], proto: u32) -> io::Result<Vec<u8>> {
+    if body.is_empty() || body.len() > MAX_PACKET || body.len() % 4 != 0 {
+        return Err(invalid());
+    }
+    let mut out = Vec::with_capacity(body.len() + 4);
+    if proto == PROTO_TAG_ABRIDGED {
+        let words = (body.len() / 4) as u32;
+        if words < 127 { out.push(words as u8); }
+        else { out.push(127); out.extend_from_slice(&words.to_le_bytes()[..3]); }
+    } else { out.extend_from_slice(&(body.len() as u32).to_le_bytes()); }
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+async fn post(client: reqwest::Client, url: reqwest::Url, domain: String, body: Vec<u8>)
+    -> Result<Vec<u8>, String> {
+    if crate::cfproxy::cfproxy_429_cooldown_remaining(&domain) > Duration::ZERO {
+        return Err("http_429_cooldown".into());
+    }
+    let mut response = client.post(url)
+        .header("Content-Type", "application/octet-stream")
+        .header("Accept-Encoding", "identity")
+        .body(body).send().await.map_err(|e| {
+            if e.is_timeout() { "http_timeout".to_string() } else { "http_connect_or_write".to_string() }
+        })?;
+    let status = response.status().as_u16();
+    if status == 429 {
+        let mut headers = std::collections::HashMap::new();
+        if let Some(retry) = response.headers().get("retry-after").and_then(|v| v.to_str().ok()) {
+            headers.insert("retry-after".to_string(), retry.to_string());
+        }
+        let err = crate::ws::WsError::Handshake(crate::ws::WsHandshakeError {
+            status_code: 429, status_line: "HTTP 429".into(), headers, location: String::new(),
+        });
+        crate::cfproxy::mark_cfproxy_429_cooldown(&domain, &err);
+    }
+    if status != 200 { return Err(format!("http_status_{status}")); }
+    if response.headers().get("content-type").and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("text/html")) {
+        return Err("unexpected_html".into());
+    }
+    if response.content_length().is_some_and(|n| n > MAX_PACKET as u64) {
+        return Err("response_too_large".into());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "http_read".to_string())? {
+        if chunk.len() > MAX_PACKET - out.len() { return Err("response_too_large".into()); }
+        out.extend_from_slice(&chunk);
+    }
+    if out.len() % 4 != 0 { return Err("response_alignment".into()); }
+    Ok(out)
+}
+
+struct Reply {
+    result: Result<Vec<u8>, String>,
+    _session: OwnedSemaphorePermit,
+    _global: OwnedSemaphorePermit,
+}
+
+/// Only called on authenticated production media sessions. The local CTR
+/// decoder has already consumed the 64-byte client handshake. HTTP uses the
+/// native packet body, not the obfuscated upstream WS initialization.
+pub async fn bridge<R, W>(
+    mut reader: R, mut writer: W, mut clt_dec: TrackedStream, mut clt_enc: TrackedStream,
+    proto: u32, dc: i32, domains: Vec<String>, cancel: CancellationToken,
+) where R: AsyncReadExt + Unpin + Send + 'static,
+        W: AsyncWriteExt + Unpin + Send + 'static {
+    let Some(_media_lane) = crate::media_cf::MEDIA_CF_GATE.acquire_queued(dc, true, &cancel).await else { return; };
+    let Some(client) = CLIENT.as_ref().cloned() else { return; };
+    let mut selected = None;
+    for domain in domains {
+        if crate::cfproxy::cfproxy_429_cooldown_remaining(&domain) > Duration::ZERO { continue; }
+        let Some(url) = endpoint(&domain, dc) else { continue; };
+        let ok = tokio::select! {
+            _ = cancel.cancelled() => return,
+            r = probe(&domain, dc) => r.0,
+        };
+        if ok { selected = Some((domain, url)); break; }
+    }
+    let Some((domain, url)) = selected else {
+        lwarn!("ARCH HTTP_MEDIA event=template_unavailable dc={}", dc);
+        return;
+    };
+    linfo!("ARCH HTTP_MEDIA event=start dc={} transport=https_http1 max_pending={}", dc, MAX_PENDING);
+    STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
+    let per_session = Arc::new(Semaphore::new(MAX_PENDING));
+    let (tx, mut rx) = mpsc::channel::<Reply>(MAX_PENDING);
+    let upload = async move {
+        let mut requests = JoinSet::new();
+        loop {
+            let (body, quick) = tokio::time::timeout(crate::config::BRIDGE_READ_TIMEOUT,
+                read_packet(&mut reader, &mut clt_dec, proto))
+                .await.map_err(|_| "client_read_timeout".to_string())?
+                .map_err(|e| format!("client_read_{:?}", e.kind()))?;
+            let session = per_session.clone().acquire_owned().await.map_err(|_| "session_closed".to_string())?;
+            let global = REQUEST_LANES.clone().acquire_owned().await.map_err(|_| "global_closed".to_string())?;
+            let size = body.len();
+            STATS.bytes_up.fetch_add(size as i64, Ordering::Relaxed);
+            let tx = tx.clone();
+            let client = client.clone();
+            let url = url.clone();
+            let domain = domain.clone();
+            requests.spawn(async move {
+                let started = std::time::Instant::now();
+                let result = post(client, url, domain, body).await;
+                linfo!("ARCH HTTP_MEDIA event=response dc={} up={} down={} quick={} elapsed_ms={} status={}",
+                    dc, size, result.as_ref().map(|b| b.len()).unwrap_or(0), quick,
+                    started.elapsed().as_millis(), if result.is_ok() { "ok" } else { "error" });
+                let _ = tx.send(Reply { result, _session: session, _global: global }).await;
+            });
+            while requests.try_join_next().is_some() {}
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), String>(())
+    };
+    let download = async {
+        while let Some(reply) = rx.recv().await {
+            let body = reply.result.as_ref().map_err(Clone::clone)?;
+            if body.is_empty() { continue; }
+            let mut framed = frame_reply(body, proto).map_err(|_| "invalid_response_frame".to_string())?;
+            clt_enc.xor(&mut framed);
+            tokio::time::timeout(Duration::from_secs(10), writer.write_all(&framed))
+                .await.map_err(|_| "client_write_timeout".to_string())?
+                .map_err(|_| "client_write_failed".to_string())?;
+            STATS.bytes_down.fetch_add(body.len() as i64, Ordering::Relaxed);
+            if body.len() == 4 && i32::from_le_bytes(body[..4].try_into().unwrap()) < 0 {
+                return Err("upstream_transport_error".to_string());
+            }
+        }
+        Ok::<(), String>(())
+    };
+    let result = tokio::select! {
+        _ = cancel.cancelled() => Ok(()),
+        r = upload => r,
+        r = download => r,
+    };
+    linfo!("ARCH HTTP_MEDIA event=end dc={} reason={}", dc, result.err().unwrap_or_else(|| "closed".into()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::new_aes_ctr;
+    use crate::config::PROTO_TAG_INTERMEDIATE;
+    #[test]
+    fn response_prefixes_and_bounds() {
+        let body = vec![1; 508];
+        let framed = frame_reply(&body, PROTO_TAG_ABRIDGED).unwrap();
+        assert_eq!(&framed[..4], &[127,127,0,0]);
+        assert_eq!(&framed[4..], &body);
+        assert_eq!(&frame_reply(&[0;24], PROTO_TAG_SECURE).unwrap()[..4], &[24,0,0,0]);
+        assert!(frame_reply(&[1;3], PROTO_TAG_INTERMEDIATE).is_err());
+    }
+    #[tokio::test]
+    async fn encrypted_padded_packet_is_read_without_transport_padding() {
+        let mut body = vec![1; 40];
+        body.extend_from_slice(&[7; 5]);
+        let mut framed = (body.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(&body);
+        let key = [5u8;32]; let iv = [8u8;16];
+        new_aes_ctr(&key, &iv).xor(&mut framed);
+        let mut dec = new_aes_ctr(&key, &iv);
+        let mut input = framed.as_slice();
+        let (read, quick) = read_packet(&mut input, &mut dec, PROTO_TAG_SECURE).await.unwrap();
+        assert_eq!(read, vec![1;40]); assert!(!quick);
+    }
+}

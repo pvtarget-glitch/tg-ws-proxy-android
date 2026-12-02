@@ -2149,9 +2149,17 @@ async fn serve_core<R, W>(
     let now = now_monotonic();
     let ws_path = ws_path_for(is_test_dc);
 
-    // A configured personal Worker takes precedence for production chats
-    // and media; its transport policy always attempts TLS first.
-    if !is_test_dc && personal_worker_configured() {
+    // HTTP media uses native packet framing rather than a WS relay init.
+    // Once client data is consumed, never retry it through another route.
+    let personal_domains = CF_WORKER_DOMAINS.read().clone();
+    if !is_test_dc && is_media && !personal_domains.is_empty() {
+        crate::cf_h2::bridge(conn_read, conn_write, clt_decryptor, clt_encryptor,
+            proto_int, dc, personal_domains, cancel_token).await;
+        return;
+    }
+
+    // Ordinary chats retain the proven Worker WebSocket route.
+    if !is_test_dc && !personal_domains.is_empty() {
         let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
         do_fallback(
             pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
