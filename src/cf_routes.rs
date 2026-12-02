@@ -109,6 +109,7 @@ struct Health {
 static HEALTH: Lazy<Mutex<Health>> = Lazy::new(|| Mutex::new(Health::default()));
 
 pub fn reset() {
+    crate::cfproxy::reset_personal_chat_port();
     let mut h = HEALTH.lock();
     h.fails.clear();
     h.preferred.clear();
@@ -123,9 +124,12 @@ fn default_secure() -> bool {
 
 pub fn preferred_secure(group: &'static str) -> bool {
     if is_worker_group(group) && personal_worker_configured() {
-        // Media retains TLS-first policy. For chat, respect a selected
-        // successful port-80 strategy rather than silently forcing TLS.
+        // A successful chat handshake overrides the initial strategy
+        // until proxy/network reset. HTTP media has an independent policy.
         if group == GROUP_WORKER {
+            if let Some(secure) = crate::cfproxy::personal_chat_secure() {
+                return secure;
+            }
             let selected = ACTIVE_STRATEGY_ID.read();
             if matches!(selected.as_str(), "cf_plain_80" | "auto:cf_plain_80") {
                 return false;
@@ -237,6 +241,9 @@ fn recently_ok(group: &'static str, key: &str, window: Duration) -> bool {
 
 fn note_winner(group: &'static str, secure: bool, label: &str) {
     let prev = preferred_secure(group);
+    if group == GROUP_WORKER && personal_worker_configured() {
+        crate::cfproxy::remember_personal_chat_port(secure);
+    }
     HEALTH.lock().preferred.insert(group, secure);
     if prev != secure {
         linfo!(

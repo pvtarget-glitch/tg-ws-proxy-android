@@ -99,7 +99,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.6.6");
+    linfo!("Rust diagnostics build: 1.2.6.7");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -404,7 +404,13 @@ pub unsafe extern "C" fn SetCfProxyConfig(
     // (*.workers.dev или с префиксом worker:). UI отдельного поля для
     // воркера не имеет, а SetCfWorkerDomains из приложения не вызывается.
     let (list, workers) = cf_routes::split_user_domains(&user_domain);
-    *CF_WORKER_DOMAINS.write() = workers;
+    {
+        let mut current = CF_WORKER_DOMAINS.write();
+        if *current != workers {
+            cfproxy::reset_personal_chat_port();
+        }
+        *current = workers;
+    }
     let mut cfg = CFPROXY.write();
     cfg.user_domain = list.join(",");
     if !list.is_empty() {
@@ -454,7 +460,12 @@ pub extern "C" fn SetCfMediaEnabled(enabled: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn SetCfWorkerDomains(c_domains: *const c_char) {
     let raw = cstr_to_string(c_domains);
-    *CF_WORKER_DOMAINS.write() = coerce_domain_list_str(&raw);
+    let workers = coerce_domain_list_str(&raw);
+    let mut current = CF_WORKER_DOMAINS.write();
+    if *current != workers {
+        cfproxy::reset_personal_chat_port();
+    }
+    *current = workers;
 }
 
 /// # Safety

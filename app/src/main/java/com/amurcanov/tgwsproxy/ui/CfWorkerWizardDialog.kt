@@ -106,7 +106,7 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                     }
                     2 -> {
                         Text("2. Код Worker", fontWeight = FontWeight.Bold)
-                        Text("Администратор заменяет код Hello World и нажимает Deploy. Шаблон 1.2.6.6 использует WebSocket для чатов и HTTP POST /apiw1 для медиа. Предыдущий шаблон необходимо заменить. Если выбран порт 80, участок до Worker не защищён TLS.")
+                        Text("Администратор заменяет код Hello World и нажимает Deploy. Шаблон 1.2.6.7 использует основные домены Telegram для WebSocket и HTTP POST /apiw1. Медиа сначала проверяет HTTPS 443. Предыдущий шаблон необходимо заменить. На порту 80 участок до Worker не защищён TLS.")
                         Text("Если Worker уже создан в предыдущей версии приложения, совершеннолетнему администратору необходимо заменить его код новым шаблоном и повторно выполнить Deploy. Обновление APK само по себе не обновляет удалённый Worker.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("Worker доступен по публичному адресу; возможны лимиты и расходы по тарифу аккаунта. Не публикуйте его адрес без необходимости.", style = MaterialTheme.typography.bodySmall)
                         Button(modifier = Modifier.fillMaxWidth(), enabled = adminConfirmed, onClick = {

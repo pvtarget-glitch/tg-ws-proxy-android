@@ -3,7 +3,7 @@ use crate::ws::{is_http_status_error, ws_connect_once, RawWebSocket, WsError};
 use crate::{ldebug, lerror, linfo, lwarn};
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -16,6 +16,27 @@ static CFPROXY_SEM: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(CFPROXY_GLOBAL
 
 /// Probe the exact configured Worker hostname, never a public relay's
 /// kws-prefixed hostname when the user has configured a Worker.
+// A successful chat WebSocket handshake teaches the next chat connection
+// which port to start with. Media HTTP uses its own transport preference.
+// Zero means no observed success in the current network/proxy session.
+static PERSONAL_CHAT_PORT: AtomicU16 = AtomicU16::new(0);
+
+pub fn personal_chat_secure() -> Option<bool> {
+    match PERSONAL_CHAT_PORT.load(Ordering::Relaxed) {
+        443 => Some(true),
+        80 => Some(false),
+        _ => None,
+    }
+}
+
+pub fn remember_personal_chat_port(secure: bool) {
+    PERSONAL_CHAT_PORT.store(if secure { 443 } else { 80 }, Ordering::Relaxed);
+}
+
+pub fn reset_personal_chat_port() {
+    PERSONAL_CHAT_PORT.store(0, Ordering::Relaxed);
+}
+
 pub fn personal_worker_probe_host() -> Option<String> {
     CF_WORKER_DOMAINS.read().first().cloned()
 }

@@ -20,7 +20,7 @@ function route(url, media) {
     dc = queryDc;
   }
   if (!/^[1-5]$/.test(dc)) return null;
-  return "kws" + dc + (media ? "-1" : "") + ".web.telegram.org";
+  return "kws" + dc + ".web.telegram.org";
 }
 
 async function boundedBody(message) {
@@ -57,7 +57,7 @@ function retryHeaders(response) {
     "Cache-Control": "no-store",
     "X-Worker-Result-Source": "telegram",
     "X-Worker-Upstream-Status": String(response.status),
-    "X-Worker-Media-Transport": "http-post-v2"
+    "X-Worker-Media-Transport": "http-post-v3"
   });
   const retry = response.headers.get("Retry-After");
   if (retry && response.status === 429) headers.set("Retry-After", retry);
@@ -161,7 +161,7 @@ export default {
         headers: { "X-Worker-Result-Source": "worker" } });
       if (request.method === "HEAD")
         return new Response(null, { status: 204, headers: {
-          "X-Worker-Media-Transport": "http-post-v2",
+          "X-Worker-Media-Transport": "http-post-v3",
           "Cache-Control": "no-store"
         }});
       return mediaPost(request, host);

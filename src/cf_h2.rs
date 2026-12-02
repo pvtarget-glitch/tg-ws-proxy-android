@@ -44,9 +44,8 @@ fn endpoint(domain: &str, dc: i32, secure: bool) -> Option<reqwest::Url> {
 /// Only a HEAD request can be retried on another port. Never resend a
 /// native packet after a failed POST; it may already have reached Telegram.
 fn preferred_ports() -> [bool; 2] {
-    let plain = matches!(crate::config::ACTIVE_STRATEGY_ID.read().as_str(),
-        "cf_plain_80" | "auto:cf_plain_80");
-    [!plain, plain]
+    // HTTP media always tries TLS first, independent of chat WS.
+    [true, false]
 }
 
 fn mark_429(domain: &str, response: &reqwest::Response) {
@@ -68,7 +67,7 @@ async fn probe_url(client: &reqwest::Client, domain: &str, url: &reqwest::Url)
     if status == 429 { mark_429(domain, &response); }
     if status != 204 { return Err(format!("head_status_{status}")); }
     if response.headers().get("x-worker-media-transport")
-        .and_then(|v| v.to_str().ok()) != Some("http-post-v2") {
+        .and_then(|v| v.to_str().ok()) != Some("http-post-v3") {
         return Err("worker_template_not_verified".into());
     }
     Ok(())
@@ -306,6 +305,11 @@ mod tests {
     use super::*;
     use crate::crypto::new_aes_ctr;
     use crate::config::PROTO_TAG_INTERMEDIATE;
+    #[test]
+    fn media_http_prefers_tls() {
+        assert_eq!(preferred_ports(), [true, false]);
+    }
+
     #[test]
     fn canonical_endpoint_and_ports() {
         let tls = endpoint("test.example.workers.dev", 2, true).unwrap();
