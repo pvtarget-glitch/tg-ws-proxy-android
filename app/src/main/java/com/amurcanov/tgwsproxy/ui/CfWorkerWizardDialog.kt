@@ -106,7 +106,7 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                     }
                     2 -> {
                         Text("2. Код Worker", fontWeight = FontWeight.Bold)
-                        Text("Администратор заменяет код Hello World и нажимает Deploy. Шаблон 1.2.6.5 использует WebSocket для чатов и экспериментальный HTTPS POST для медиа. Предыдущий TCP-шаблон необходимо заменить.")
+                        Text("Администратор заменяет код Hello World и нажимает Deploy. Шаблон 1.2.6.6 использует WebSocket для чатов и HTTP POST /apiw1 для медиа. Предыдущий шаблон необходимо заменить. Если выбран порт 80, участок до Worker не защищён TLS.")
                         Text("Если Worker уже создан в предыдущей версии приложения, совершеннолетнему администратору необходимо заменить его код новым шаблоном и повторно выполнить Deploy. Обновление APK само по себе не обновляет удалённый Worker.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("Worker доступен по публичному адресу; возможны лимиты и расходы по тарифу аккаунта. Не публикуйте его адрес без необходимости.", style = MaterialTheme.typography.bodySmall)
                         Button(modifier = Modifier.fillMaxWidth(), enabled = adminConfirmed, onClick = {
@@ -133,7 +133,7 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                             supportingText = { Text("HTTPS, без пути и параметров.") },
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Text("Сохранение включит личный Worker для медиа. Чаты проверяются через HTTP 101; медиа — через HEAD нового HTTP-маршрута. Это не проверка передачи файлов.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Сохранение включит личный Worker для медиа. Чаты проверяются через HTTP 101; медиа — через HEAD /apiw1 нового шаблона. Это не проверка передачи файлов.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Button(
                             enabled = !busy && domain != null,
                             modifier = Modifier.fillMaxWidth(),

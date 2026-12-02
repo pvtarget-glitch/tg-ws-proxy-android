@@ -7,16 +7,18 @@ function route(url, media) {
   const alias = media
     ? /^\/kws([1-5])-1\/apiw1$/.exec(url.pathname)
     : /^\/kws([1-5])(?:-1)?$/.exec(url.pathname);
+  const ids = url.searchParams.getAll("dc");
+  if (ids.length > 1) return null;
+  const queryDc = ids[0] === "203" ? "2" : ids[0];
   if (alias) {
-    if (url.searchParams.has("dc")) return null;
     dc = alias[1];
+    if (ids.length && queryDc !== dc) return null;
   } else {
-    const paths = media ? ["/api", "/apiw1"] : ["/apiws"];
-    if (!paths.includes(url.pathname) ||
-        url.searchParams.getAll("dc").length !== 1) return null;
-    dc = url.searchParams.get("dc");
+    // POST aliases may differ, but a valid DC is always mandatory.
+    if ((!media && url.pathname !== "/apiws") || ids.length !== 1)
+      return null;
+    dc = queryDc;
   }
-  if (dc === "203") dc = "2";
   if (!/^[1-5]$/.test(dc)) return null;
   return "kws" + dc + (media ? "-1" : "") + ".web.telegram.org";
 }
@@ -51,7 +53,12 @@ async function boundedBody(message) {
 }
 
 function retryHeaders(response) {
-  const headers = new Headers({ "Cache-Control": "no-store" });
+  const headers = new Headers({
+    "Cache-Control": "no-store",
+    "X-Worker-Result-Source": "telegram",
+    "X-Worker-Upstream-Status": String(response.status),
+    "X-Worker-Media-Transport": "http-post-v2"
+  });
   const retry = response.headers.get("Retry-After");
   if (retry && response.status === 429) headers.set("Retry-After", retry);
   return headers;
@@ -61,7 +68,8 @@ async function mediaPost(request, host) {
   try {
     const body = await boundedBody(request);
     if (!body.length || body.length % 4)
-      return new Response("Invalid packet", { status: 400 });
+      return new Response("Invalid packet", { status: 400,
+        headers: { "X-Worker-Result-Source": "worker" } });
     const resp = await fetch("https://" + host + "/apiw1", {
       method: "POST",
       headers: {
@@ -82,13 +90,15 @@ async function mediaPost(request, host) {
     }
     if ((resp.headers.get("Content-Type") || "").toLowerCase().includes("text/html")) {
       if (resp.body) await resp.body.cancel();
-      return new Response("Unexpected upstream content", { status: 502 });
+      return new Response("Unexpected upstream content", { status: 502, headers });
     }
     const result = await boundedBody(resp);
     headers.set("Content-Type", "application/octet-stream");
-    return new Response(result, { status: 200, headers });
+    // boundedBody returns the exact binary response, with a 4 MiB limit.
+    return new Response(result.buffer, { status: 200, headers });
   } catch (error) {
-    return new Response(null, { status: error instanceof RangeError ? 413 : 502 });
+    return new Response(null, { status: error instanceof RangeError ? 413 : 502,
+      headers: { "X-Worker-Result-Source": "worker" } });
   }
 }
 
@@ -147,10 +157,11 @@ export default {
     const url = new URL(request.url);
     if (request.method === "HEAD" || request.method === "POST") {
       const host = route(url, true);
-      if (!host) return new Response("Invalid media route", { status: 400 });
+      if (!host) return new Response("Invalid media route", { status: 400,
+        headers: { "X-Worker-Result-Source": "worker" } });
       if (request.method === "HEAD")
         return new Response(null, { status: 204, headers: {
-          "X-Worker-Media-Transport": "http-post-v1",
+          "X-Worker-Media-Transport": "http-post-v2",
           "Cache-Control": "no-store"
         }});
       return mediaPost(request, host);

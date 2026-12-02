@@ -91,9 +91,8 @@ pub fn ws_domains(dc: i32, is_media: bool) -> Vec<String> {
     }
 }
 
-/// The Worker transports raw MTProto TCP for both session types. The
-/// signed media DC remains in the encrypted initialization, not the URL.
-/// The destination must match the fixed production DC table.
+/// The legacy Worker WebSocket route is used for chats; personal media
+/// uses cf_h2 instead. Keep the existing validated DC query format.
 pub fn worker_ws_path(dc: i32, _is_media: bool, fallback_dst: &str) -> Option<String> {
     let expected = *DC_DEFAULT_IPS.get(&dc)?;
     if fallback_dst != expected {

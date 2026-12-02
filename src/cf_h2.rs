@@ -1,9 +1,9 @@
 //! Experimental packet-oriented HTTP media transport. Inspired by the
 //! Flowseal cf_h2 transport design, but uses the existing locked reqwest
-//! HTTP/1.1 client. No automatic replay, no plaintext HTTP, no redirects.
+//! HTTP/1.1 client. Route selection precedes payload transmission; no replay or redirects.
 use crate::config::{DC_OVERRIDES, PROTO_TAG_ABRIDGED, PROTO_TAG_SECURE, STATS};
 use crate::crypto::TrackedStream;
-use crate::{linfo, lwarn};
+use crate::{ldebug, linfo};
 use once_cell::sync::Lazy;
 use std::io;
 use std::sync::{Arc, atomic::Ordering};
@@ -19,7 +19,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 static REQUEST_LANES: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(12)));
 static CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
     reqwest::Client::builder()
-        .https_only(true).no_proxy()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(REQUEST_TIMEOUT)
@@ -29,34 +29,83 @@ static CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid MTProto frame") }
 
-fn endpoint(domain: &str, dc: i32) -> Option<reqwest::Url> {
+fn endpoint(domain: &str, dc: i32, secure: bool) -> Option<reqwest::Url> {
     let dc = DC_OVERRIDES.get(&dc).copied().unwrap_or(dc);
     if !(1..=5).contains(&dc) || domain.is_empty() || domain.len() > 253
         || !domain.split('.').all(|l| !l.is_empty() && l.len() <= 63
             && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')) {
         return None;
     }
-    let url = reqwest::Url::parse(&format!("https://{domain}/kws{dc}-1/apiw1")).ok()?;
+    let scheme = if secure { "https" } else { "http" };
+    let url = reqwest::Url::parse(&format!("{scheme}://{domain}/apiw1?dc={dc}&media=1")).ok()?;
     (url.host_str() == Some(domain)).then_some(url)
 }
 
-/// Verifies that the new template exposes its media route, not a Telegram
-/// media download. No session payload or credentials are sent.
+/// Only a HEAD request can be retried on another port. Never resend a
+/// native packet after a failed POST; it may already have reached Telegram.
+fn preferred_ports() -> [bool; 2] {
+    let plain = matches!(crate::config::ACTIVE_STRATEGY_ID.read().as_str(),
+        "cf_plain_80" | "auto:cf_plain_80");
+    [!plain, plain]
+}
+
+fn mark_429(domain: &str, response: &reqwest::Response) {
+    let mut headers = std::collections::HashMap::new();
+    if let Some(retry) = response.headers().get("retry-after").and_then(|v| v.to_str().ok()) {
+        headers.insert("retry-after".to_string(), retry.to_string());
+    }
+    let err = crate::ws::WsError::Handshake(crate::ws::WsHandshakeError {
+        status_code: 429, status_line: "HTTP 429".into(), headers, location: String::new(),
+    });
+    crate::cfproxy::mark_cfproxy_429_cooldown(domain, &err);
+}
+
+async fn probe_url(client: &reqwest::Client, domain: &str, url: &reqwest::Url)
+    -> Result<(), String> {
+    let response = client.head(url.clone()).timeout(Duration::from_secs(5))
+        .send().await.map_err(|e| if e.is_timeout() { "head_timeout" } else { "head_connect" }.to_string())?;
+    let status = response.status().as_u16();
+    if status == 429 { mark_429(domain, &response); }
+    if status != 204 { return Err(format!("head_status_{status}")); }
+    if response.headers().get("x-worker-media-transport")
+        .and_then(|v| v.to_str().ok()) != Some("http-post-v2") {
+        return Err("worker_template_not_verified".into());
+    }
+    Ok(())
+}
+
+async fn select_url(client: &reqwest::Client, domain: &str, dc: i32)
+    -> Result<reqwest::Url, String> {
+    let mut last = "invalid_endpoint".to_string();
+    for secure in preferred_ports() {
+        if crate::cfproxy::cfproxy_429_cooldown_remaining(domain) > Duration::ZERO {
+            return Err("http_429_cooldown".into());
+        }
+        let Some(url) = endpoint(domain, dc, secure) else { continue; };
+        match probe_url(client, domain, &url).await {
+            Ok(()) => return Ok(url),
+            Err(e) => {
+                ldebug!("ARCH HTTP_MEDIA event=probe_failed dc={} port={} reason={}", dc,
+                    if secure { 443 } else { 80 }, e);
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
+/// HEAD proves the template and route are reachable, not media delivery.
 pub async fn probe(domain: &str, dc: i32) -> (bool, String, u64) {
     let started = std::time::Instant::now();
-    let result = async {
-        let url = endpoint(domain, dc).ok_or("invalid_endpoint")?;
-        let client = CLIENT.as_ref().ok_or("client_unavailable")?;
-        let response = client.head(url).timeout(Duration::from_secs(5)).send().await
-            .map_err(|_| "head_failed")?;
-        if response.status().as_u16() == 204 &&
-            response.headers().get("x-worker-media-transport")
-                .and_then(|v| v.to_str().ok()) == Some("http-post-v1") {
-            Ok("http_204_template_only")
-        } else { Err("worker_template_not_verified") }
-    }.await;
+    let result = match CLIENT.as_ref() {
+        Some(client) => select_url(client, domain, dc).await,
+        None => Err("client_unavailable".into()),
+    };
     let ms = started.elapsed().as_millis() as u64;
-    match result { Ok(s) => (true, s.into(), ms), Err(s) => (false, s.into(), ms) }
+    match result {
+        Ok(url) => (true, format!("http_204_template_only_port_{}", url.port_or_known_default().unwrap_or(0)), ms),
+        Err(s) => (false, s, ms),
+    }
 }
 
 async fn read_clear<R: AsyncReadExt + Unpin>(
@@ -125,17 +174,14 @@ async fn post(client: reqwest::Client, url: reqwest::Url, domain: String, body: 
             if e.is_timeout() { "http_timeout".to_string() } else { "http_connect_or_write".to_string() }
         })?;
     let status = response.status().as_u16();
-    if status == 429 {
-        let mut headers = std::collections::HashMap::new();
-        if let Some(retry) = response.headers().get("retry-after").and_then(|v| v.to_str().ok()) {
-            headers.insert("retry-after".to_string(), retry.to_string());
-        }
-        let err = crate::ws::WsError::Handshake(crate::ws::WsHandshakeError {
-            status_code: 429, status_line: "HTTP 429".into(), headers, location: String::new(),
-        });
-        crate::cfproxy::mark_cfproxy_429_cooldown(&domain, &err);
-    }
-    if status != 200 { return Err(format!("http_status_{status}")); }
+    if status == 429 { mark_429(&domain, &response); }
+    let source = match response.headers().get("x-worker-result-source").and_then(|v| v.to_str().ok()) {
+        Some("telegram") => "telegram",
+        Some("worker") => "worker",
+        _ => "unknown",
+    };
+    ldebug!("ARCH HTTP_MEDIA event=http_status status={} source={}", status, source);
+    if status != 200 { return Err(format!("http_status_{status}_source_{source}")); }
     if response.headers().get("content-type").and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.to_ascii_lowercase().contains("text/html")) {
         return Err("unexpected_html".into());
@@ -166,33 +212,50 @@ pub async fn bridge<R, W>(
     proto: u32, dc: i32, domains: Vec<String>, cancel: CancellationToken,
 ) where R: AsyncReadExt + Unpin + Send + 'static,
         W: AsyncWriteExt + Unpin + Send + 'static {
+    // Do not probe a Worker for a local session that never sends a packet.
+    // The packet is buffered once and used only on the chosen route.
+    let first = tokio::select! {
+        _ = cancel.cancelled() => return,
+        r = tokio::time::timeout(crate::config::BRIDGE_READ_TIMEOUT,
+            read_packet(&mut reader, &mut clt_dec, proto)) => match r {
+            Ok(Ok(packet)) => packet,
+            _ => return,
+        },
+    };
     let Some(_media_lane) = crate::media_cf::MEDIA_CF_GATE.acquire_queued(dc, true, &cancel).await else { return; };
     let Some(client) = CLIENT.as_ref().cloned() else { return; };
     let mut selected = None;
+    let mut failure = "no_worker".to_string();
     for domain in domains {
-        if crate::cfproxy::cfproxy_429_cooldown_remaining(&domain) > Duration::ZERO { continue; }
-        let Some(url) = endpoint(&domain, dc) else { continue; };
-        let ok = tokio::select! {
+        let result = tokio::select! {
             _ = cancel.cancelled() => return,
-            r = probe(&domain, dc) => r.0,
+            r = select_url(&client, &domain, dc) => r,
         };
-        if ok { selected = Some((domain, url)); break; }
+        match result {
+            Ok(url) => { selected = Some((domain, url)); break; }
+            Err(e) => failure = e,
+        }
     }
     let Some((domain, url)) = selected else {
-        lwarn!("ARCH HTTP_MEDIA event=template_unavailable dc={}", dc);
+        ldebug!("ARCH HTTP_MEDIA event=route_unavailable dc={} reason={}", dc, failure);
         return;
     };
-    linfo!("ARCH HTTP_MEDIA event=start dc={} transport=https_http1 max_pending={}", dc, MAX_PENDING);
+    linfo!("ARCH HTTP_MEDIA event=start dc={} transport={} port={} max_pending={}", dc,
+        url.scheme(), url.port_or_known_default().unwrap_or(0), MAX_PENDING);
     STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
     let per_session = Arc::new(Semaphore::new(MAX_PENDING));
     let (tx, mut rx) = mpsc::channel::<Reply>(MAX_PENDING);
     let upload = async move {
         let mut requests = JoinSet::new();
+        let mut first = Some(first);
         loop {
-            let (body, quick) = tokio::time::timeout(crate::config::BRIDGE_READ_TIMEOUT,
-                read_packet(&mut reader, &mut clt_dec, proto))
-                .await.map_err(|_| "client_read_timeout".to_string())?
-                .map_err(|e| format!("client_read_{:?}", e.kind()))?;
+            let (body, quick) = match first.take() {
+                Some(packet) => packet,
+                None => tokio::time::timeout(crate::config::BRIDGE_READ_TIMEOUT,
+                    read_packet(&mut reader, &mut clt_dec, proto))
+                    .await.map_err(|_| "client_read_timeout".to_string())?
+                    .map_err(|e| format!("client_read_{:?}", e.kind()))?,
+            };
             let session = per_session.clone().acquire_owned().await.map_err(|_| "session_closed".to_string())?;
             let global = REQUEST_LANES.clone().acquire_owned().await.map_err(|_| "global_closed".to_string())?;
             let size = body.len();
@@ -243,6 +306,17 @@ mod tests {
     use super::*;
     use crate::crypto::new_aes_ctr;
     use crate::config::PROTO_TAG_INTERMEDIATE;
+    #[test]
+    fn canonical_endpoint_and_ports() {
+        let tls = endpoint("test.example.workers.dev", 2, true).unwrap();
+        assert_eq!(tls.as_str(), "https://test.example.workers.dev/apiw1?dc=2&media=1");
+        assert_eq!(tls.port_or_known_default(), Some(443));
+        let plain = endpoint("test.example.workers.dev", 203, false).unwrap();
+        assert_eq!(plain.as_str(), "http://test.example.workers.dev/apiw1?dc=2&media=1");
+        assert_eq!(plain.port_or_known_default(), Some(80));
+        assert!(endpoint("test.example/path", 2, true).is_none());
+        assert!(endpoint("test.example", 9, true).is_none());
+    }
     #[test]
     fn response_prefixes_and_bounds() {
         let body = vec![1; 508];
