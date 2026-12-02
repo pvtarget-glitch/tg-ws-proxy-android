@@ -130,7 +130,7 @@ pub async fn probe_cf_worker(domain: &str) -> String {
         "elapsed_ms": chat.2.max(media.2),
         "chat": {"ok": chat.0, "detail": chat.1, "elapsed_ms": chat.2},
         "media": {"ok": media.0, "detail": media.1, "elapsed_ms": media.2},
-        "scope": "chat_ws_and_media_template_only", "full_media_download_verified": false
+        "scope": "chat_ws_and_media_upstream_head_only", "full_media_download_verified": false
     }).to_string()
 }
 

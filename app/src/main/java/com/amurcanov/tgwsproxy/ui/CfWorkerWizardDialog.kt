@@ -106,7 +106,7 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                     }
                     2 -> {
                         Text("2. Код Worker", fontWeight = FontWeight.Bold)
-                        Text("Администратор заменяет код Hello World и нажимает Deploy. Шаблон 1.2.6.7 использует основные домены Telegram для WebSocket и HTTP POST /apiw1. Медиа сначала проверяет HTTPS 443. Предыдущий шаблон необходимо заменить. На порту 80 участок до Worker не защищён TLS.")
+                        Text("Администратор заменяет код Hello World и нажимает Deploy. Шаблон 1.2.6.8 сохраняет WebSocket чатов. Экспериментальный HTTP-маршрут медиа проверяет реальный HEAD Telegram через TLS 443; совместимость POST не подтверждена. Предыдущий шаблон необходимо заменить.")
                         Text("Если Worker уже создан в предыдущей версии приложения, совершеннолетнему администратору необходимо заменить его код новым шаблоном и повторно выполнить Deploy. Обновление APK само по себе не обновляет удалённый Worker.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("Worker доступен по публичному адресу; возможны лимиты и расходы по тарифу аккаунта. Не публикуйте его адрес без необходимости.", style = MaterialTheme.typography.bodySmall)
                         Button(modifier = Modifier.fillMaxWidth(), enabled = adminConfirmed, onClick = {
@@ -133,7 +133,7 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                             supportingText = { Text("HTTPS, без пути и параметров.") },
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Text("Сохранение включит личный Worker для медиа. Чаты проверяются через HTTP 101; медиа — через HEAD /apiw1 нового шаблона. Это не проверка передачи файлов.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Сохранение включит личный Worker для медиа. Чаты проверяются через HTTP 101; медиа — по реальному ответу HEAD upstream. Успешный HEAD не гарантирует работу POST или передачу файлов.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Button(
                             enabled = !busy && domain != null,
                             modifier = Modifier.fillMaxWidth(),
@@ -154,7 +154,7 @@ fun CfWorkerWizardDialog(settingsStore: SettingsStore, savedDomain: String, onDi
                                             val route = report.optJSONObject(key)
                                                 ?: return name + ": " + report.optString("detail", "нет ответа")
                                             return name + ": " + if (route.optBoolean("ok"))
-                                                (if (key == "media") "HTTP 204 (шаблон, " else "HTTP 101 (") + route.optLong("elapsed_ms") + " мс)"
+                                                (if (key == "media") "HEAD upstream принят (" else "HTTP 101 (") + route.optLong("elapsed_ms") + " мс)"
                                             else route.optString("detail", "нет ответа")
                                         }
                                         val result = describeRoute("Чаты", "chat") + "\n" +

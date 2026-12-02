@@ -57,7 +57,7 @@ function retryHeaders(response) {
     "Cache-Control": "no-store",
     "X-Worker-Result-Source": "telegram",
     "X-Worker-Upstream-Status": String(response.status),
-    "X-Worker-Media-Transport": "http-post-v3"
+    "X-Worker-Media-Transport": "http-post-v4"
   });
   const retry = response.headers.get("Retry-After");
   if (retry && response.status === 429) headers.set("Retry-After", retry);
@@ -159,11 +159,30 @@ export default {
       const host = route(url, true);
       if (!host) return new Response("Invalid media route", { status: 400,
         headers: { "X-Worker-Result-Source": "worker" } });
-      if (request.method === "HEAD")
-        return new Response(null, { status: 204, headers: {
-          "X-Worker-Media-Transport": "http-post-v3",
-          "Cache-Control": "no-store"
-        }});
+      if (request.method === "HEAD") {
+        // Do not advertise a synthetic success. The experimental upstream
+        // must respond; a HEAD is still not proof of working MTProto POST.
+        try {
+          const resp = await fetch("https://" + host + "/apiw1", {
+            method: "HEAD",
+            headers: {
+              "Accept-Encoding": "identity",
+              Origin: "https://web.telegram.org"
+            },
+            redirect: "manual"
+          });
+          return new Response(null, {
+            status: resp.status >= 200 && resp.status <= 599 ? resp.status : 502,
+            headers: retryHeaders(resp)
+          });
+        } catch {
+          return new Response(null, { status: 502, headers: {
+            "X-Worker-Result-Source": "worker",
+            "X-Worker-Media-Transport": "http-post-v4",
+            "Cache-Control": "no-store"
+          }});
+        }
+      }
       return mediaPost(request, host);
     }
     if (request.method !== "GET")

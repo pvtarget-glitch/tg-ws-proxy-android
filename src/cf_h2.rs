@@ -1,6 +1,7 @@
 //! Experimental packet-oriented HTTP media transport. Inspired by the
 //! Flowseal cf_h2 transport design, but uses the existing locked reqwest
-//! HTTP/1.1 client. Route selection precedes payload transmission; no replay or redirects.
+//! HTTP/1.1 client. This is not the upstream CF Proxy HTTP/2 implementation.
+//! Probe the actual configured upstream before sending client payload. No replay or redirects.
 use crate::config::{DC_OVERRIDES, PROTO_TAG_ABRIDGED, PROTO_TAG_SECURE, STATS};
 use crate::crypto::TrackedStream;
 use crate::{ldebug, linfo};
@@ -19,7 +20,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 static REQUEST_LANES: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(12)));
 static CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
     reqwest::Client::builder()
-        .no_proxy()
+        .https_only(true).no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(REQUEST_TIMEOUT)
@@ -41,11 +42,16 @@ fn endpoint(domain: &str, dc: i32, secure: bool) -> Option<reqwest::Url> {
     (url.host_str() == Some(domain)).then_some(url)
 }
 
-/// Only a HEAD request can be retried on another port. Never resend a
-/// native packet after a failed POST; it may already have reached Telegram.
-fn preferred_ports() -> [bool; 2] {
-    // HTTP media always tries TLS first, independent of chat WS.
-    [true, false]
+// Match upstream's TLS requirement for media HTTP, independently of WS.
+fn preferred_ports() -> [bool; 1] { [true] }
+
+fn accepts_preflight(status: u16) -> bool {
+    (200..300).contains(&status) || matches!(status, 405 | 501)
+}
+
+fn transport_error_body(status: u16) -> Option<Vec<u8>> {
+    matches!(status, 403 | 404 | 429 | 444)
+        .then(|| (-(i32::from(status))).to_le_bytes().to_vec())
 }
 
 fn mark_429(domain: &str, response: &reqwest::Response) {
@@ -65,11 +71,16 @@ async fn probe_url(client: &reqwest::Client, domain: &str, url: &reqwest::Url)
         .send().await.map_err(|e| if e.is_timeout() { "head_timeout" } else { "head_connect" }.to_string())?;
     let status = response.status().as_u16();
     if status == 429 { mark_429(domain, &response); }
-    if status != 204 { return Err(format!("head_status_{status}")); }
-    if response.headers().get("x-worker-media-transport")
-        .and_then(|v| v.to_str().ok()) != Some("http-post-v3") {
-        return Err("worker_template_not_verified".into());
+    let marker = response.headers().get("x-worker-media-transport")
+        .and_then(|v| v.to_str().ok());
+    let source = response.headers().get("x-worker-result-source")
+        .and_then(|v| v.to_str().ok());
+    let upstream = response.headers().get("x-worker-upstream-status")
+        .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u16>().ok());
+    if marker != Some("http-post-v4") || source != Some("telegram") || upstream != Some(status) {
+        return Err(format!("head_unverified_status_{status}"));
     }
+    if !accepts_preflight(status) { return Err(format!("head_status_{status}_source_telegram")); }
     Ok(())
 }
 
@@ -93,7 +104,7 @@ async fn select_url(client: &reqwest::Client, domain: &str, dc: i32)
     Err(last)
 }
 
-/// HEAD proves the template and route are reachable, not media delivery.
+/// HEAD checks the actual upstream HTTP status, not media delivery.
 pub async fn probe(domain: &str, dc: i32) -> (bool, String, u64) {
     let started = std::time::Instant::now();
     let result = match CLIENT.as_ref() {
@@ -102,7 +113,7 @@ pub async fn probe(domain: &str, dc: i32) -> (bool, String, u64) {
     };
     let ms = started.elapsed().as_millis() as u64;
     match result {
-        Ok(url) => (true, format!("http_204_template_only_port_{}", url.port_or_known_default().unwrap_or(0)), ms),
+        Ok(url) => (true, format!("upstream_head_accepted_port_{}", url.port_or_known_default().unwrap_or(0)), ms),
         Err(s) => (false, s, ms),
     }
 }
@@ -156,7 +167,13 @@ fn frame_reply(body: &[u8], proto: u32) -> io::Result<Vec<u8>> {
         let words = (body.len() / 4) as u32;
         if words < 127 { out.push(words as u8); }
         else { out.push(127); out.extend_from_slice(&words.to_le_bytes()[..3]); }
-    } else { out.extend_from_slice(&(body.len() as u32).to_le_bytes()); }
+    } else {
+        let padding = if proto == PROTO_TAG_SECURE { (rand::random::<u8>() % 4) as usize } else { 0 };
+        out.extend_from_slice(&((body.len() + padding) as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        out.extend((0..padding).map(|_| rand::random::<u8>()));
+        return Ok(out);
+    }
     out.extend_from_slice(body);
     Ok(out)
 }
@@ -180,18 +197,27 @@ async fn post(client: reqwest::Client, url: reqwest::Url, domain: String, body: 
         _ => "unknown",
     };
     ldebug!("ARCH HTTP_MEDIA event=http_status status={} source={}", status, source);
-    if status != 200 { return Err(format!("http_status_{status}_source_{source}")); }
+    if status != 200 {
+        // Match upstream's native transport-error delivery; never treat
+        // an HTTP failure as a successful media payload.
+        if let Some(body) = transport_error_body(status) { return Ok(body); }
+        return Err(format!("http_status_{status}_source_{source}"));
+    }
     if response.headers().get("content-type").and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.to_ascii_lowercase().contains("text/html")) {
         return Err("unexpected_html".into());
     }
-    if response.content_length().is_some_and(|n| n > MAX_PACKET as u64) {
+    let declared = response.content_length();
+    if declared.is_some_and(|n| n > MAX_PACKET as u64) {
         return Err("response_too_large".into());
     }
     let mut out = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "http_read".to_string())? {
         if chunk.len() > MAX_PACKET - out.len() { return Err("response_too_large".into()); }
         out.extend_from_slice(&chunk);
+    }
+    if declared.is_some_and(|n| n != out.len() as u64) {
+        return Err("response_length_mismatch".into());
     }
     if out.len() % 4 != 0 { return Err("response_alignment".into()); }
     Ok(out)
@@ -268,7 +294,11 @@ pub async fn bridge<R, W>(
                 let result = post(client, url, domain, body).await;
                 linfo!("ARCH HTTP_MEDIA event=response dc={} up={} down={} quick={} elapsed_ms={} status={}",
                     dc, size, result.as_ref().map(|b| b.len()).unwrap_or(0), quick,
-                    started.elapsed().as_millis(), if result.is_ok() { "ok" } else { "error" });
+                    started.elapsed().as_millis(), match result.as_ref() {
+                        Ok(b) if b.len() == 4 && i32::from_le_bytes(b[..4].try_into().unwrap()) < 0 => "transport_error",
+                        Ok(_) => "ok",
+                        Err(_) => "error",
+                    });
                 let _ = tx.send(Reply { result, _session: session, _global: global }).await;
             });
             while requests.try_join_next().is_some() {}
@@ -287,7 +317,7 @@ pub async fn bridge<R, W>(
                 .map_err(|_| "client_write_failed".to_string())?;
             STATS.bytes_down.fetch_add(body.len() as i64, Ordering::Relaxed);
             if body.len() == 4 && i32::from_le_bytes(body[..4].try_into().unwrap()) < 0 {
-                return Err("upstream_transport_error".to_string());
+                return Err(format!("upstream_transport_error_{}", i32::from_le_bytes(body[..4].try_into().unwrap())));
             }
         }
         Ok::<(), String>(())
@@ -307,7 +337,7 @@ mod tests {
     use crate::config::PROTO_TAG_INTERMEDIATE;
     #[test]
     fn media_http_prefers_tls() {
-        assert_eq!(preferred_ports(), [true, false]);
+        assert_eq!(preferred_ports(), [true]);
     }
 
     #[test]
@@ -327,9 +357,26 @@ mod tests {
         let framed = frame_reply(&body, PROTO_TAG_ABRIDGED).unwrap();
         assert_eq!(&framed[..4], &[127,127,0,0]);
         assert_eq!(&framed[4..], &body);
-        assert_eq!(&frame_reply(&[0;24], PROTO_TAG_SECURE).unwrap()[..4], &[24,0,0,0]);
+        let secure = frame_reply(&[0;24], PROTO_TAG_SECURE).unwrap();
+        let size = u32::from_le_bytes(secure[..4].try_into().unwrap()) as usize;
+        assert!((24..=27).contains(&size));
+        assert_eq!(size + 4, secure.len());
+        assert_eq!(&secure[4..28], &[0;24]);
         assert!(frame_reply(&[1;3], PROTO_TAG_INTERMEDIATE).is_err());
     }
+    #[test]
+    fn preflight_and_native_transport_error() {
+        assert!(accepts_preflight(200));
+        assert!(accepts_preflight(405));
+        assert!(accepts_preflight(501));
+        assert!(!accepts_preflight(404));
+        assert!(!accepts_preflight(429));
+        let code = transport_error_body(404).unwrap();
+        assert_eq!(code, (-404i32).to_le_bytes().to_vec());
+        assert_eq!(frame_reply(&code, PROTO_TAG_ABRIDGED).unwrap()[0], 1);
+        assert!(transport_error_body(500).is_none());
+    }
+
     #[tokio::test]
     async fn encrypted_padded_packet_is_read_without_transport_padding() {
         let mut body = vec![1; 40];
