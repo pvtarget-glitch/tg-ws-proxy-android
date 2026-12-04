@@ -17,11 +17,13 @@ static CFPROXY_SEM: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(CFPROXY_GLOBAL
 // Worker port preference and payload-failure cooldown are scoped to a
 // network/configuration generation, shared by chat and media.
 const PERSONAL_PLAIN_COOLDOWN: Duration = Duration::from_secs(120);
+const WORKER_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct PersonalPortHealth {
     preferred: Option<bool>,
     plain_until: Option<Instant>,
+    worker_until: std::collections::HashMap<String, Instant>,
     generation: u64,
 }
 
@@ -46,9 +48,22 @@ impl PersonalPortHealth {
         true
     }
 
+    fn worker_available(&self, domain: &str, now: Instant) -> bool {
+        self.worker_until.get(domain).is_none_or(|until| now >= *until)
+    }
+
+    fn worker_failed(&mut self, generation: u64, domain: &str, now: Instant) -> bool {
+        if generation != self.generation { return false; }
+        let until = now + WORKER_FAILURE_COOLDOWN;
+        let entry = self.worker_until.entry(domain.to_owned()).or_insert(until);
+        *entry = (*entry).max(until);
+        true
+    }
+
     fn reset(&mut self) {
         self.preferred = None;
         self.plain_until = None;
+        self.worker_until.clear();
         self.generation = self.generation.wrapping_add(1);
     }
 }
@@ -63,6 +78,14 @@ pub fn personal_chat_secure() -> Option<bool> {
 
 pub fn personal_worker_plain_allowed() -> bool {
     PERSONAL_PORT.lock().plain_allowed(Instant::now())
+}
+
+pub fn personal_worker_available(domain: &str) -> bool {
+    PERSONAL_PORT.lock().worker_available(domain, Instant::now())
+}
+
+pub fn mark_personal_worker_unresponsive(generation: u64, domain: &str) -> bool {
+    PERSONAL_PORT.lock().worker_failed(generation, domain, Instant::now())
 }
 
 pub fn personal_port_generation() -> u64 {
@@ -84,6 +107,19 @@ pub fn reset_personal_chat_port() {
 #[cfg(test)]
 mod personal_port_tests {
     use super::*;
+
+    #[test]
+    fn worker_cooldown_is_domain_scoped_and_expires() {
+        let now = Instant::now();
+        let mut health = PersonalPortHealth::default();
+        assert!(health.worker_failed(0, "a.example", now));
+        assert!(!health.worker_available("a.example", now + Duration::from_secs(59)));
+        assert!(health.worker_available("a.example", now + Duration::from_secs(60)));
+        assert!(health.worker_available("b.example", now));
+        health.reset();
+        assert!(health.worker_available("a.example", now));
+        assert!(!health.worker_failed(0, "a.example", now));
+    }
 
     #[test]
     fn zero_download_on_plain_marks_tls_preferred_for_120_seconds() {
@@ -386,10 +422,15 @@ pub fn ordered_cf_domains(dc: i32, media: bool) -> Vec<String> {
         crate::balancer::BALANCER.read().get_domains_for_dc(dc)
     };
     let mut seen = std::collections::HashSet::new();
-    ordered.into_iter().map(|d| cf_domain_key(&d))
+    let mut candidates: Vec<String> = ordered.into_iter().map(|d| cf_domain_key(&d))
         .filter(|d| !d.is_empty() && seen.insert(d.clone()))
         .filter(|d| cfproxy_429_cooldown_remaining(d) == Duration::ZERO)
-        .collect()
+        .collect();
+    // Keep an alternate port eligible, but prefer a domain without a
+    // recent timeout over a formerly sticky, currently penalized domain.
+    let group = if media { crate::cf_routes::GROUP_CF_MEDIA } else { crate::cf_routes::GROUP_CF };
+    candidates.sort_by_key(|d| crate::cf_routes::public_domain_penalized(group, d));
+    candidates
 }
 
 pub fn init_cfproxy_domains() {

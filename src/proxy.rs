@@ -706,6 +706,8 @@ impl CfWorkerPool {
             let mut hit = None;
             while let Some(e) = bucket.pop_front() {
                 if now - e.created > CF_WORKER_POOL_MAX_AGE || e.ws.is_closed()
+                    || !worker_domains.contains(&e.worker_domain)
+                    || !crate::cfproxy::personal_worker_available(&e.worker_domain)
                     || (!e.ws.secure && is_personal_worker(&e.worker_domain)
                         && !crate::cfproxy::personal_worker_plain_allowed()) {
                     let ws = e.ws;
@@ -822,7 +824,7 @@ impl CfWorkerPool {
         let mut domains = Vec::new();
         let mut seen = HashSet::new();
         for domain in worker_domains {
-            if !seen.insert(domain.clone()) {
+            if !seen.insert(domain.clone()) || !crate::cfproxy::personal_worker_available(&domain) {
                 continue;
             }
             if let Some(until) = exhausted.get(&domain) {
@@ -1712,7 +1714,7 @@ async fn cfproxy_acquire_ws(
             .await?;
     clear_cfproxy_429_cooldown(&target.key);
     if !is_media && crate::balancer::BALANCER.write().update_domain_for_dc(dc, &target.key) {
-        linfo!(" CF домен для DC{} -> {}", dc, target.key);
+        linfo!("Switched active CF domain dc={} domain={}", dc, target.key);
     }
     Some((ws, target.key))
 }
@@ -1772,6 +1774,11 @@ where
     let mut worker_domains = CF_WORKER_DOMAINS.read().clone();
     let personal_worker = !worker_domains.is_empty();
     let worker_first_media = is_media && !is_test && personal_worker;
+    worker_domains.retain(|d| crate::cfproxy::personal_worker_available(d));
+    if personal_worker && worker_domains.is_empty() && !is_test {
+        ldebug!("ARCH CF_WORKER event=cooldown_skip dc={} media={} fallback=public_if_enabled", dc, is_media);
+    }
+    let worker_lane = worker_first_media && !worker_domains.is_empty();
     let skip_cf = is_media && !media_cf_enabled_for(CF_MEDIA.load(Ordering::Relaxed), personal_worker)
         && BUILTIN_DPI_PREFERENCE.load(Ordering::Relaxed) != 3;
     let media_cf_requested = is_media && !is_test
@@ -1784,16 +1791,16 @@ where
     // CF/Worker relay. A saturated queue is not an upstream failure.
     let mut media_cf_permit = if media_cf_requested {
         let queued_at = std::time::Instant::now();
-        if MEDIA_CF_GATE.available_permits(worker_first_media) == 0 {
+        if MEDIA_CF_GATE.available_permits(worker_lane) == 0 {
             linfo!("ARCH MEDIA_CF event=queued dc={} max_global={}", dc,
-                crate::media_cf::media_concurrency_limit(worker_first_media));
+                crate::media_cf::media_concurrency_limit(worker_lane));
         }
-        let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, worker_first_media, &cancel_token).await else {
+        let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, worker_lane, &cancel_token).await else {
             return false;
         };
         STATS.cf_media_started.fetch_add(1, Ordering::Relaxed);
         linfo!("ARCH MEDIA_CF event=trial_start dc={} max_global={} queued_ms={}", dc,
-            crate::media_cf::media_concurrency_limit(worker_first_media), queued_at.elapsed().as_millis());
+            crate::media_cf::media_concurrency_limit(worker_lane), queued_at.elapsed().as_millis());
         Some(permit)
     } else { None };
     if is_media {
@@ -1867,7 +1874,8 @@ where
             let personal = is_personal_worker(&worker_domain);
             let route = format!("worker:{}", worker_domain);
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
-            if (secure || !personal || crate::cfproxy::personal_worker_plain_allowed())
+            if (!personal || (crate::cfproxy::personal_worker_available(&worker_domain)
+                    && (secure || crate::cfproxy::personal_worker_plain_allowed())))
                 && ws.send(relay_init).await.is_ok() {
                 let outcome = bridge_ws(
                     conn_read,
@@ -1885,10 +1893,15 @@ where
                 )
                 .await;
                 if personal && !cancel_token.is_cancelled()
-                    && crate::cfproxy::record_personal_worker_outcome(
+                    && outcome.up_bytes > 500 && outcome.down_bytes == 0 {
+                    if crate::cfproxy::mark_personal_worker_unresponsive(port_generation, &worker_domain) {
+                        linfo!("ARCH CF_WORKER event=payload_failure dc={} media={} up_bytes={} down_bytes={} cooldown_secs=60 classification=heuristic",
+                            dc, is_media, outcome.up_bytes, outcome.down_bytes);
+                    }
+                    if crate::cfproxy::record_personal_worker_outcome(
                         port_generation, secure, outcome.up_bytes, outcome.down_bytes) {
-                    linfo!("ARCH CF_WORKER event=plain_payload_failure dc={} media={} up_bytes={} down_bytes={} cooldown_secs=120 preferred_port=443 classification=heuristic",
-                        dc, is_media, outcome.up_bytes, outcome.down_bytes);
+                        linfo!("ARCH CF_WORKER event=plain_payload_failure dc={} media={} cooldown_secs=120 preferred_port=443", dc, is_media);
+                    }
                 }
                 record_media_cf_outcome(&mut media_cf_permit, dc, &route, &outcome);
                 return true;
@@ -1903,7 +1916,7 @@ where
 
     // Release the Worker lane before waiting for a public lane, so a
     // group of Worker failures cannot deadlock the shared admission gate.
-    if worker_first_media && use_cf {
+    if worker_lane && use_cf {
         drop(media_cf_permit.take());
         linfo!("ARCH MEDIA_CF event=worker_setup_failed dc={} fallback=public_ws", dc);
         let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, false, &cancel_token).await else {

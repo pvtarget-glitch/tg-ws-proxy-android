@@ -82,12 +82,20 @@ impl Timing {
 }
 
 pub static TIMING: Lazy<RwLock<Timing>> = Lazy::new(|| RwLock::new(Timing::DEFAULT));
+const PUBLIC_TIMING_DEFAULT: Timing = Timing {
+    attempt: Duration::from_millis(1500),
+    budget: Duration::from_secs(12),
+    ..Timing::DEFAULT
+};
+static PUBLIC_TIMING: Lazy<RwLock<Timing>> = Lazy::new(|| RwLock::new(PUBLIC_TIMING_DEFAULT));
+const PUBLIC_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
 
-fn network_timing() -> Timing {
-    let mut t = *TIMING.read();
+fn network_timing(group: &str) -> Timing {
+    let public = !is_worker_group(group);
+    let mut t = if public { *PUBLIC_TIMING.read() } else { *TIMING.read() };
     if MOBILE_NETWORK.load(Ordering::Relaxed) {
         t.attempt = t.attempt.min(MOBILE_DIAL_TIMEOUT);
-        t.budget = t.budget.min(Duration::from_secs(6));
+        if !public { t.budget = t.budget.min(Duration::from_secs(6)); }
         t.second_mode_delay = t.second_mode_delay.min(Duration::from_millis(300));
         t.stagger = t.stagger.min(Duration::from_millis(300));
         t.max_parallel = t.max_parallel.min(2);
@@ -100,6 +108,7 @@ fn network_timing() -> Timing {
 struct Health {
     // Transport group is part of the key: media failures cannot poison chat.
     fails: HashMap<(&'static str, String, bool), (u32, Instant)>,
+    public_timeouts: HashMap<(&'static str, String, bool), Instant>,
     // группа -> режим, который отвечал последним (true = TLS 443)
     preferred: HashMap<&'static str, bool>,
     // (группа, ключ) -> когда маршрут последний раз ответил
@@ -112,6 +121,7 @@ pub fn reset() {
     crate::cfproxy::reset_personal_chat_port();
     let mut h = HEALTH.lock();
     h.fails.clear();
+    h.public_timeouts.clear();
     h.preferred.clear();
     h.last_ok.clear();
     FLIGHTS.lock().clear();
@@ -148,7 +158,19 @@ pub fn preferred_secure(group: &'static str) -> bool {
         .unwrap_or_else(default_secure)
 }
 
+fn public_timeout_active(h: &Health, group: &'static str, key: &str, secure: bool, now: Instant) -> bool {
+    h.public_timeouts.get(&(group, key.to_owned(), secure)).is_some_and(|until| now < *until)
+}
+
+pub(crate) fn public_domain_penalized(group: &'static str, key: &str) -> bool {
+    let h = HEALTH.lock();
+    let now = Instant::now();
+    public_timeout_active(&h, group, key, true, now)
+        || public_timeout_active(&h, group, key, false, now)
+}
+
 fn usable(h: &Health, group: &'static str, key: &str, secure: bool, now: Instant) -> bool {
+    if public_timeout_active(h, group, key, secure, now) { return false; }
     match h.fails.get(&(group, key.to_string(), secure)) {
         Some((_, until)) => now >= *until,
         None => true,
@@ -185,6 +207,7 @@ fn probe_candidate(
     for x in targets {
         for &m in modes {
             let secure = if auto { m } else { primary };
+            if public_timeout_active(&h, group, &x.key, secure, now) { continue; }
             let until = h
                 .fails
                 .get(&(group, x.key.clone(), secure))
@@ -204,9 +227,17 @@ fn probe_candidate(
 }
 
 fn mark_failed(group: &'static str, key: &str, secure: bool, err: &WsError) {
-    let t = *TIMING.read();
+    let t = network_timing(group);
     let now = Instant::now();
     let mut h = HEALTH.lock();
+    if !is_worker_group(group) && matches!(err, WsError::Timeout) {
+        // A timeout on one transport is not proof the other port is down.
+        // Never bypass this fixed pause through the all-cooled probe path.
+        h.public_timeouts.insert((group, key.to_owned(), secure), now + PUBLIC_TIMEOUT_COOLDOWN);
+        h.last_ok.remove(&(group, key.to_owned()));
+        ldebug!("ARCH CF_ROUTE event=public_timeout group={} domain={} tls={} cooldown_secs=30", group, key, secure);
+        return;
+    }
     let mut modes = vec![secure];
     if let Some(h) = err.handshake() {
         // До Cloudflare дошли, но домен ответил ошибкой (404/403/429...):
@@ -230,6 +261,7 @@ fn mark_failed(group: &'static str, key: &str, secure: bool, err: &WsError) {
 fn mark_ok(group: &'static str, key: &str, secure: bool) {
     let mut h = HEALTH.lock();
     h.fails.remove(&(group, key.to_string(), secure));
+    // Do not clear an active timeout imposed by a concurrent attempt.
     h.last_ok.insert((group, key.to_string()), Instant::now());
 }
 
@@ -283,10 +315,11 @@ async fn attempt(host: String, path: String, secure: bool, per_try: Duration) ->
 async fn race_media(
     targets: &[Target], path: &str, group: &'static str, label: &str,
 ) -> Option<(RawWebSocket, Target, bool)> {
-    let t = network_timing();
+    let t = network_timing(group);
     let deadline = tokio::time::Instant::now() + t.budget;
     let primary = preferred_secure(group);
     let personal = is_worker_group(group) && personal_worker_configured();
+    let worker_generation = crate::cfproxy::personal_port_generation();
     let modes = if personal && !crate::cfproxy::personal_worker_plain_allowed() {
         vec![true]
     } else if personal {
@@ -296,6 +329,7 @@ async fn race_media(
     } else { vec![primary] };
     for secure in modes {
         for target in targets {
+            if personal && !crate::cfproxy::personal_worker_available(&target.key) { continue; }
             // Recheck because another session can fail while this one dials.
             if personal && !secure && !crate::cfproxy::personal_worker_plain_allowed() {
                 continue;
@@ -312,14 +346,16 @@ async fn race_media(
             let attempt_budget = if personal && secure == primary
                 && crate::cfproxy::personal_worker_plain_allowed() {
                 remaining.min(t.attempt).min(t.budget / 2)
-            } else { remaining.min(t.attempt * 2) };
+            } else if !is_worker_group(group) { remaining.min(t.attempt) }
+            else { remaining.min(t.attempt * 2) };
             let result = tokio::time::timeout(
                 attempt_budget,
                 attempt(target.host.clone(), path.to_owned(), secure, t.attempt),
             ).await.unwrap_or(Err(WsError::Timeout));
             match result {
                 Ok(ws) => {
-                    if personal && !secure && !crate::cfproxy::personal_worker_plain_allowed() {
+                    if personal && (!crate::cfproxy::personal_worker_available(&target.key)
+                        || (!secure && !crate::cfproxy::personal_worker_plain_allowed())) {
                         let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
                         continue;
                     }
@@ -328,7 +364,13 @@ async fn race_media(
                     return Some((ws, target.clone(), secure));
                 }
                 Err(e) => {
-                    mark_failed(group, &target.key, secure, &e);
+                    if personal && matches!(&e, WsError::Timeout) {
+                        if crate::cfproxy::mark_personal_worker_unresponsive(worker_generation, &target.key) {
+                            linfo!("ARCH CF_WORKER event=setup_timeout domain={} cooldown_secs=60", target.key);
+                        }
+                    } else {
+                        mark_failed(group, &target.key, secure, &e);
+                    }
                     if crate::ws::is_http_status_error(&e, 429) {
                         crate::cfproxy::mark_cfproxy_429_cooldown(&target.key, &e);
                     }
@@ -355,7 +397,7 @@ pub async fn race(
         // Media and unselected chat routes still prefer TLS.
         return race_media(targets, path, group, label).await;
     }
-    let t = network_timing();
+    let t = network_timing(group);
     let primary = preferred_secure(group);
     let auto = CF_AUTO_MODE.load(Ordering::Relaxed);
 
@@ -424,6 +466,12 @@ pub async fn race(
             } else {
                 break;
             };
+            // A queued candidate may have timed out in another session
+            // since these queues were constructed.
+            if crate::cfproxy::cfproxy_429_cooldown_remaining(&target.key) > Duration::ZERO
+                || public_timeout_active(&HEALTH.lock(), group, &target.key, secure, Instant::now()) {
+                continue;
+            }
             if secure == primary {
                 running_primary += 1;
             }
@@ -435,10 +483,11 @@ pub async fn race(
             };
             let path = path.to_string();
             let per_try = t.attempt;
+            let attempt_budget = if is_worker_group(group) { per_try * 2 } else { per_try };
             set.spawn(async move {
                 let host = target.host.clone();
                 // Общий предел попытки: подключение по имени + повтор по DoH-адресу.
-                let r = match tokio::time::timeout(per_try * 2, attempt(host, path, secure, per_try)).await {
+                let r = match tokio::time::timeout(attempt_budget, attempt(host, path, secure, per_try)).await {
                     Ok(r) => r,
                     Err(_) => Err(WsError::Timeout),
                 };
@@ -586,8 +635,9 @@ pub async fn connect(
             res
         }
         Role::Follower(mut rx) => {
-            let t = network_timing();
-            let waited = tokio::time::timeout(t.budget + t.attempt, async {
+            let t = network_timing(group);
+            let deadline = tokio::time::Instant::now() + t.budget;
+            let waited = tokio::time::timeout_at(deadline, async {
                 loop {
                     if let Some(r) = rx.borrow().clone() {
                         return Some(r);
@@ -600,8 +650,9 @@ pub async fn connect(
             .await;
             match waited {
                 Ok(Some(Some((target, secure)))) => {
+                    let attempt_budget = if is_worker_group(group) { t.attempt * 2 } else { t.attempt };
                     let r = tokio::time::timeout(
-                        t.attempt * 2,
+                        attempt_budget.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
                         attempt(target.host.clone(), path.to_string(), secure, t.attempt),
                     )
                     .await
@@ -622,7 +673,8 @@ pub async fn connect(
                 // Ведущий отменён или завис — перебираем сами.
                 _ => {}
             }
-            race(targets, path, group, label, what, quiet).await
+            tokio::time::timeout_at(deadline, race(targets, path, group, label, what, quiet))
+                .await.unwrap_or(None)
         }
     }
 }
@@ -953,6 +1005,7 @@ mod tests {
     fn setup(disable_secure: bool) {
         reset();
         *TIMING.write() = fast_timing();
+        *PUBLIC_TIMING.write() = fast_timing();
         DISABLE_SECURE.store(disable_secure, Ordering::SeqCst);
         CF_AUTO_MODE.store(true, Ordering::SeqCst);
         CF_DPI_SPLIT.store(true, Ordering::SeqCst);
@@ -1036,7 +1089,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_cooled_domain_is_probed_and_recovers() {
+    async fn public_timeout_cooldown_is_not_bypassed_by_probe() {
         let _g = SERIAL.lock().await;
         setup(true);
         let _net = start_net(Mode::Ws, Mode::Ws).await;
@@ -1045,9 +1098,17 @@ mod tests {
         let err = WsError::Timeout;
         mark_failed(GROUP_CF, &tg[0].key, true, &err);
         mark_failed(GROUP_CF, &tg[0].key, false, &err);
-        // Раньше здесь был мгновенный None на 20+ с; теперь — проба и успех.
+        assert!(public_domain_penalized(GROUP_CF, &tg[0].key));
         let r = race(&tg, "/apiws", GROUP_CF, "t", "CF", true).await;
-        assert!(r.is_some());
+        assert!(r.is_none());
+        {
+            let mut health = HEALTH.lock();
+            let now = Instant::now();
+            health.public_timeouts.insert((GROUP_CF, tg[0].key.clone(), true), now);
+            health.public_timeouts.insert((GROUP_CF, tg[0].key.clone(), false), now);
+        }
+        assert!(!public_domain_penalized(GROUP_CF, &tg[0].key));
+        assert!(race(&tg, "/apiws", GROUP_CF, "t", "CF", true).await.is_some());
     }
 
     #[tokio::test]
@@ -1112,7 +1173,7 @@ mod tests {
             }
         });
         let sni = "kws2.mytgproxy.com";
-        let _ = ws_connect_cf("127.0.0.1", sni, "/apiws", Duration::from_millis(500), true).await;
+        let _ = crate::ws::ws_connect_explicit("127.0.0.1", sni, "/apiws", Duration::from_millis(500), None, true, true).await;
         let chunks = got.lock().clone();
         let all: Vec<u8> = chunks.concat();
         // Разбираем TLS-рекорды: должно быть минимум два handshake-рекорда,
