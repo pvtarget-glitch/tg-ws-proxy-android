@@ -90,6 +90,7 @@ pub struct BuiltinDpiStream {
     skip_split_delay: bool,
     queue: std::collections::VecDeque<(Vec<u8>, usize)>,
     inter_chunk_delay: Option<Pin<Box<tokio::time::Sleep>>>,
+    pending_write: Option<Vec<u8>>,
 }
 
 // Preserve the internal TLS stream type used by the existing WS implementation.
@@ -147,6 +148,7 @@ impl BuiltinDpiStream {
             skip_split_delay: name.is_some_and(|host| host.ends_with(".workers.dev")),
             queue: std::collections::VecDeque::new(),
             inter_chunk_delay: None,
+            pending_write: None,
         }
     }
 
@@ -254,6 +256,24 @@ impl AsyncWrite for BuiltinDpiStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+        // A buffered write must finish before reporting success to the TLS BIO.
+        // OpenSSL may immediately call flush, where a WouldBlock from the
+        // native-tls adapter can be interpreted as a fatal handshake error.
+        if let Some(pending) = this.pending_write.as_ref() {
+            if pending.as_slice() != buf {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput, "buffer changed while write was pending",
+                )));
+            }
+            return match this.poll_drain(cx) {
+                Poll::Ready(Ok(())) => {
+                    let n = this.pending_write.take().expect("pending write").len();
+                    Poll::Ready(Ok(n))
+                }
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            };
+        }
         match this.poll_drain(cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -274,10 +294,15 @@ impl AsyncWrite for BuiltinDpiStream {
                 for part in parts {
                     this.queue.push_back((part, 0));
                 }
-                if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
-                    return Poll::Ready(Err(e));
-                }
-                return Poll::Ready(Ok(buf.len()));
+                this.pending_write = Some(buf.to_vec());
+                return match this.poll_drain(cx) {
+                    Poll::Ready(Ok(())) => {
+                        this.pending_write = None;
+                        Poll::Ready(Ok(buf.len()))
+                    }
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Pending => Poll::Pending,
+                };
             }
         }
         Pin::new(&mut this.inner).poll_write(cx, buf)
