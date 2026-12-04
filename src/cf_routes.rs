@@ -83,8 +83,8 @@ impl Timing {
 
 pub static TIMING: Lazy<RwLock<Timing>> = Lazy::new(|| RwLock::new(Timing::DEFAULT));
 const PUBLIC_TIMING_DEFAULT: Timing = Timing {
-    attempt: Duration::from_millis(1500),
-    budget: Duration::from_secs(12),
+    attempt: Duration::from_millis(3500),
+    budget: Duration::from_secs(16),
     ..Timing::DEFAULT
 };
 static PUBLIC_TIMING: Lazy<RwLock<Timing>> = Lazy::new(|| RwLock::new(PUBLIC_TIMING_DEFAULT));

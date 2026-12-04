@@ -34,7 +34,8 @@ class ProxyService : Service() {
     private var networkManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var networkRefreshJob: Job? = null
-    private var mobileStrategyJob: Job? = null
+    @Volatile private var mobileStrategyJob: Job? = null
+    @Volatile private var mobileProbeNetworkId: String? = null
     private var healthWindowAt = 0L
     private var healthErrors = 0L
     private var healthDown = 0.0
@@ -51,6 +52,20 @@ class ProxyService : Service() {
         return cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
                 !cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                 !cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }
+
+    private fun currentDefaultNetworkId(): String? {
+        val manager = networkManager
+            ?: getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            manager.activeNetwork?.toString()
+        } else null
+    }
+
+    private fun probeOnSameCellularNetwork(): Boolean {
+        return mobileStrategyJob?.isActive == true &&
+                isCellularDefault() &&
+                mobileProbeNetworkId == currentDefaultNetworkId()
     }
 
     private fun sessionNetworkLabel(): String {
@@ -96,7 +111,8 @@ class ProxyService : Service() {
         if (lastBuiltinDpiMode != 0) return
         if (mobileStrategyJob?.isActive == true || _mobileStrategyStatus.value.startsWith("manual:")) return
         lastMobileProbeAt = android.os.SystemClock.elapsedRealtime()
-        mobileStrategyJob = serviceScope.launch {
+        mobileProbeNetworkId = currentDefaultNetworkId()
+        val probe = serviceScope.launch(start = CoroutineStart.LAZY) {
             if (!_isRunning.value || stopInProgress || !isCellularDefault()) return@launch
             _mobileStrategyStatus.value = "probing"
             try {
@@ -111,6 +127,8 @@ class ProxyService : Service() {
                 Log.w(TAG, "ARCH STRATEGY event=mobile_probe_failed type=${e.javaClass.simpleName}")
             }
         }
+        mobileStrategyJob = probe
+        probe.start()
     }
     @Volatile private var lastNetworkState: String = ""
     @Volatile private var lastDefaultNetwork: String? = null
@@ -143,13 +161,24 @@ class ProxyService : Service() {
 
     private fun scheduleNativeNetworkRefresh(reason: String) {
         if (!_isRunning.value || stopInProgress) return
-        // Invalidate the previous probe immediately. Reset native failures
-        // before debounce/selection rather than leaving old cooldowns active.
-        mobileStrategyJob?.cancel()
-        mobileStrategyJob = null
+        // Initial callbacks can describe the cellular network already being
+        // tested. Do not cancel the job or increment the native network epoch
+        // for the same default network. Real changes still invalidate it.
+        if (probeOnSameCellularNetwork()) {
+            Log.i(TAG, "ARCH NETWORK event=refresh_deferred reason=$reason active_probe=true same_cellular=true")
+            return
+        }
         networkRefreshJob?.cancel()
         networkRefreshJob = serviceScope.launch {
             if (!_isRunning.value || stopInProgress) return@launch
+            // A startup probe can begin after this refresh was scheduled.
+            if (probeOnSameCellularNetwork()) {
+                Log.i(TAG, "ARCH NETWORK event=refresh_deferred reason=$reason active_probe=true same_cellular=true")
+                return@launch
+            }
+            mobileStrategyJob?.cancel()
+            mobileStrategyJob = null
+            mobileProbeNetworkId = null
             try {
                 val cellular = isCellularDefault()
                 NativeProxy.setMobileNetwork(cellular)
@@ -749,6 +778,7 @@ class ProxyService : Service() {
             _isVerifiedRunning.value = false
             mobileStrategyJob?.cancel()
             mobileStrategyJob = null
+            mobileProbeNetworkId = null
             _mobileStrategyStatus.value = ""
             healthWindowAt = 0L
         }

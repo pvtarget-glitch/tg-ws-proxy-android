@@ -173,6 +173,12 @@ pub struct WsPool {
     cancel_token: CancellationToken,
 }
 
+fn background_direct_pool_allowed() -> bool {
+    !(MOBILE_NETWORK.load(Ordering::Relaxed)
+        && CFPROXY_ENABLED.load(Ordering::Relaxed)
+        && !MANUAL_DIRECT_SELECTED.load(Ordering::Relaxed))
+}
+
 impl WsPool {
     pub fn new(cancel_token: CancellationToken) -> WsPool {
         WsPool {
@@ -256,6 +262,10 @@ impl WsPool {
         target_ip: String,
         domains: Vec<String>,
     ) {
+        if !background_direct_pool_allowed() {
+            ldebug!("ARCH POOL event=refill_skip dc={} media={} reason=mobile_cf", slot.dc, slot.is_media != 0);
+            return;
+        }
         // Selected upstream sessions never use speculative direct sockets.
         if (slot.is_media != 0 && personal_worker_configured())
             || upstream_for(slot.is_media != 0).is_some() || builtin_direct_mode().is_some() { return; }
@@ -306,6 +316,7 @@ impl WsPool {
         let _guard = RefillGuard {
             state: state.clone(),
         };
+        if !background_direct_pool_allowed() { return; }
         let cur_len = state.queue.lock().await.len();
         let pool_sz = POOL_SIZE.load(Ordering::Relaxed).max(0) as usize;
         if cur_len >= pool_sz || pool_sz == 0 {
@@ -324,6 +335,7 @@ impl WsPool {
         let mut attempted = 0;
         for _ in 0..planned {
             if self.cancel_token.is_cancelled()
+                || !background_direct_pool_allowed()
                 || (slot.is_media != 0 && personal_worker_configured())
                 || upstream_for(slot.is_media != 0).is_some()
                 || builtin_direct_mode().is_some()
@@ -366,8 +378,9 @@ impl WsPool {
         }
         ldebug!("ARCH POOL event=batch_done dc={} media={} attempted={} connected={}",
             slot.dc, slot.is_media != 0, attempted, connected);
-        // A stale generation should not score a network failure.
-        if generation != self.generation.load(Ordering::SeqCst) {
+        // A stale or disabled background attempt should not score a
+        // network failure, including when CF mode was selected mid-batch.
+        if generation != self.generation.load(Ordering::SeqCst) || !background_direct_pool_allowed() {
             return;
         }
 
@@ -551,6 +564,10 @@ impl WsPool {
     }
 
     pub async fn warmup(self: &Arc<Self>, dc_opt_map: &HashMap<i32, String>) {
+        if !background_direct_pool_allowed() {
+            linfo!("ARCH POOL event=warmup_skip reason=mobile_cf");
+            return;
+        }
         let mut ndcs = 0;
         for (dc, target_ip) in dc_opt_map {
             if target_ip.is_empty() {
@@ -1637,6 +1654,17 @@ pub async fn tcp_connect_any_port(dst: &str, preferred: u16, label: &str) -> Opt
     None
 }
 
+const FAILED_ROUTE_CLOSE_DELAY: Duration = Duration::from_millis(600);
+
+async fn defer_failed_route_close(cancel: &CancellationToken) {
+    // Delay before dropping the local stream halves. Sleeping after
+    // do_fallback returns would already have closed the client socket.
+    tokio::select! {
+        _ = cancel.cancelled() => {},
+        _ = tokio::time::sleep(FAILED_ROUTE_CLOSE_DELAY) => {},
+    }
+}
+
 pub async fn tcp_fallback<R, W>(
     conn_read: R,
     conn_write: W,
@@ -1653,12 +1681,16 @@ where
 {
     let mut remote = match tcp_connect_any_port(dst, port, &label).await {
         Some(r) => r,
-        None => return false,
+        None => {
+            defer_failed_route_close(&cancel_token).await;
+            return false;
+        }
     };
     let _ = remote.set_nodelay(true);
 
     STATS.connections_tcp_fallback.fetch_add(1, Ordering::Relaxed);
     if remote.write_all(init).await.is_err() {
+        defer_failed_route_close(&cancel_token).await;
         return false;
     }
     let (clt_dec, clt_enc, tg_enc, tg_dec) = ctx_streams;
@@ -2008,6 +2040,7 @@ where
     // force a direct TCP connection for configured Worker media.
     if worker_first_media {
         linfo!("ARCH MEDIA_CF event=ws_routes_unavailable dc={} action=retry_client_no_direct_tcp", dc);
+        defer_failed_route_close(&cancel_token).await;
         return false;
     }
 
@@ -2030,6 +2063,7 @@ where
         if ip_on_cooldown || dc_on_cooldown || tcp_on_cooldown {
             linfo!("ARCH MEDIA_CF event=tcp_deferred dc={} ip_cooldown={} dc_cooldown={} tcp_cooldown={}",
                 dc, ip_on_cooldown, dc_on_cooldown, tcp_on_cooldown);
+            defer_failed_route_close(&cancel_token).await;
             return false;
         }
     }
@@ -2058,6 +2092,7 @@ where
         .await;
     }
 
+    defer_failed_route_close(&cancel_token).await;
     false
 }
 
