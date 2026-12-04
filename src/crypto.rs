@@ -175,6 +175,25 @@ impl MsgSplitter {
         parts
     }
 
+    /// Complete the first media packet, then preserve all remaining bytes in
+    /// order as one passthrough frame. An incomplete first packet remains
+    /// buffered until the next read, regardless of TCP read boundaries.
+    pub fn split_first_media(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        let mut parts = self.split(chunk);
+        if parts.is_empty() {
+            return parts;
+        }
+        let mut rest = parts.split_off(1).concat();
+        for tail in self.flush() {
+            rest.extend_from_slice(&tail);
+        }
+        self.disabled = true;
+        if !rest.is_empty() {
+            parts.push(rest);
+        }
+        parts
+    }
+
     pub fn flush(&mut self) -> Vec<Vec<u8>> {
         if self.cipher_buf.is_empty() {
             return Vec::new();
@@ -372,5 +391,31 @@ mod relay_header_tests {
             dec.xor(&mut payload);
             assert_eq!(payload, [0x12u8; 37]);
         }
+    }
+}
+
+#[cfg(test)]
+mod first_media_split_tests {
+    use super::*;
+    use crate::config::PROTO_TAG_INTERMEDIATE;
+
+    #[test]
+    fn first_media_packet_spans_reads_and_preserves_every_trailing_byte() {
+        let init = [0u8; 64];
+        let mut splitter = MsgSplitter::new(&init, PROTO_TAG_INTERMEDIATE).unwrap();
+        let mut cipher = Aes256Ctr::new(init[8..40].into(), init[40..56].into());
+        let mut skip = [0u8; 64];
+        cipher.apply_keystream(&mut skip);
+        let mut wire = Vec::new();
+        for byte in [1u8, 2, 3] {
+            wire.extend_from_slice(&4u32.to_le_bytes());
+            wire.extend_from_slice(&[byte; 4]);
+        }
+        cipher.apply_keystream(&mut wire);
+        assert!(splitter.split_first_media(&wire[..3]).is_empty());
+        let parts = splitter.split_first_media(&wire[3..19]);
+        assert_eq!(parts, vec![wire[..8].to_vec(), wire[8..19].to_vec()]);
+        assert!(splitter.flush().is_empty());
+        assert_eq!(splitter.split_first_media(&wire[19..]), vec![wire[19..].to_vec()]);
     }
 }

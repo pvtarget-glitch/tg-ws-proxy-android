@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
-pub const MEDIA_CF_CONCURRENT_GLOBAL: usize = 6;
-pub const PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL: usize = 6;
+pub const MEDIA_CF_CONCURRENT_GLOBAL: usize = 16;
+pub const PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL: usize = 16;
 
 pub fn media_concurrency_limit(personal_worker: bool) -> usize {
     if personal_worker { PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL } else { MEDIA_CF_CONCURRENT_GLOBAL }
@@ -205,9 +205,9 @@ mod tests {
     fn completed_setup_releases_capacity_but_keeps_health() {
         let gate = MediaCfGate::default();
         let mut a = gate.acquire(2, 0.0).unwrap();
-        assert_eq!(gate.available_permits(false), 5);
+        assert_eq!(gate.available_permits(false), 15);
         a.release_setup_lanes();
-        assert_eq!(gate.available_permits(false), 6);
+        assert_eq!(gate.available_permits(false), 16);
         assert_eq!(a.record_route("cf:a.example", 1.0, true), 2.0);
         assert!(!gate.route_available(2, "cf:a.example", 2.0));
     }
@@ -235,9 +235,9 @@ mod tests {
     fn limits_simultaneous_media_attempts_globally() {
         let gate = MediaCfGate::default();
         let mut active = Vec::new();
-        assert_eq!(media_concurrency_limit(false), 6);
-        for dc in [2, 4, 5, 1, 2, 4] {
-            active.push(gate.acquire(dc, 10.0).unwrap());
+        assert_eq!(media_concurrency_limit(false), 16);
+        for i in 0..16 {
+            active.push(gate.acquire(1 + i % 5, 10.0).unwrap());
         }
         assert_eq!(gate.available_permits(false), 0);
         assert!(matches!(gate.acquire(5, 10.0), Err((GateReject::Saturated, 0))));
@@ -249,15 +249,15 @@ mod tests {
     }
 
     #[test]
-    fn public_and_personal_worker_share_six_total_lanes() {
+    fn public_and_personal_worker_share_sixteen_total_lanes() {
         let gate = MediaCfGate::default();
         let mut active = Vec::new();
-        assert_eq!(media_concurrency_limit(true), 6);
-        for dc in [2, 4, 1] {
-            active.push(gate.try_acquire(dc, false).unwrap());
+        assert_eq!(media_concurrency_limit(true), 16);
+        for i in 0..8 {
+            active.push(gate.try_acquire(1 + i % 5, false).unwrap());
         }
-        for dc in [2, 4, 5] {
-            active.push(gate.try_acquire(dc, true).unwrap());
+        for i in 0..8 {
+            active.push(gate.try_acquire(1 + i % 5, true).unwrap());
         }
         assert_eq!(gate.available_permits(true), 0);
         assert_eq!(gate.available_permits(false), 0);

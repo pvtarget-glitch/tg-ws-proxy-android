@@ -1175,7 +1175,16 @@ where
 
             let generation = if watch_chat { pending_up.lock().await.generation } else { 0 };
             let (send_err, sent) = if let Some(sp) = splitter.as_mut() {
-                let parts = sp.split(chunk);
+                let parts = if is_media {
+                    sp.split_first_media(chunk)
+                } else {
+                    sp.split(chunk)
+                };
+                // The first complete media packet has been framed; no further
+                // splitter buffering or per-packet WS writes for this session.
+                if is_media && !parts.is_empty() {
+                    splitter = None;
+                }
                 if parts.len() > 1 {
                     (ws_up.send_batch(&parts).await.is_err(), true)
                 } else if parts.len() == 1 {

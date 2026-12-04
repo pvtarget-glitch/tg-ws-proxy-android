@@ -63,8 +63,8 @@ pub const DEFAULT_PORT: u16 = 1443;
 pub const TCP_NODELAY: bool = true;
 pub static MOBILE_NETWORK: AtomicBool = AtomicBool::new(false);
 pub const MOBILE_DIAL_TIMEOUT: Duration = Duration::from_secs(6);
-pub const DEFAULT_RECV_BUF: usize = 256 * 1024;
-pub const DEFAULT_SEND_BUF: usize = 256 * 1024;
+pub const DEFAULT_RECV_BUF: usize = 512 * 1024;
+pub const DEFAULT_SEND_BUF: usize = 512 * 1024;
 pub const DEFAULT_POOL_SZ: i32 = 4;
 
 // proxy/tg_ws_proxy.py: IP_FAIL_COOLDOWN / DC_FAIL_COOLDOWN / WS_FAIL_TIMEOUT
@@ -127,7 +127,7 @@ pub const BRIDGE_PING_CHECK: Duration = Duration::from_secs(5);
 pub const BRIDGE_PING_IDLE: Duration = Duration::from_secs(20);
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WS_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
-pub const WS_BRIDGE_CHUNK_SIZE: usize = 64 * 1024;
+pub const WS_BRIDGE_CHUNK_SIZE: usize = 512 * 1024;
 pub const POOLED_FRAME_CAP: usize = WS_BRIDGE_CHUNK_SIZE + 32;
 
 // proxy/pool.py::_WsPool
@@ -160,7 +160,7 @@ pub const CFPROXY_GLOBAL_PARALLEL: usize = 4;
 
 pub static RECV_BUF: AtomicI32 = AtomicI32::new(DEFAULT_RECV_BUF as i32);
 pub static SEND_BUF: AtomicI32 = AtomicI32::new(DEFAULT_SEND_BUF as i32);
-pub static BUFFER_SIZE: AtomicI32 = AtomicI32::new(256 * 1024);
+pub static BUFFER_SIZE: AtomicI32 = AtomicI32::new(512 * 1024);
 pub static POOL_SIZE: AtomicI32 = AtomicI32::new(DEFAULT_POOL_SZ);
 pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(false);
 // proxy/config.py::ProxyConfig — мобильные эквиваленты
