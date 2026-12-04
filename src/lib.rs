@@ -99,7 +99,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.7.5");
+    linfo!("Rust diagnostics build: 1.2.7.6");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -330,7 +330,7 @@ pub extern "C" fn AutoSelectMobileStrategy() -> *mut c_char {
     let report = runtime().block_on(async {
         tokio::select! {
             _ = cancel.cancelled() => None,
-            result = tokio::time::timeout(std::time::Duration::from_secs(18), strategy_benchmark::benchmark()) => result.ok(),
+            result = tokio::time::timeout(std::time::Duration::from_secs(30), strategy_benchmark::benchmark()) => result.ok(),
         }
     });
     let Some(report) = report else { return status("probe_canceled"); };

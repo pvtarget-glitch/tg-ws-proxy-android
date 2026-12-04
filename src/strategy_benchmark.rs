@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 const DIAL_TIMEOUT: Duration = MOBILE_DIAL_TIMEOUT;
-const PROBE_CONCURRENCY: usize = 2;
+const PROBE_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Debug)]
 struct Candidate {
