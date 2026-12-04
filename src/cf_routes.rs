@@ -1162,20 +1162,30 @@ mod tests {
         // «DPI»: сырой TCP-сервер, который записывает всё, что пришло.
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         TEST_PORT_TLS.store(l.local_addr().unwrap().port(), Ordering::SeqCst);
-        let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-        let g2 = got.clone();
-        tokio::spawn(async move {
-            let (mut s, _) = l.accept().await.unwrap();
+        // Await the capture itself: a detached reader may not be scheduled
+        // before native-tls returns an error or the handshake times out.
+        let capture = async {
+            let (mut s, _) = tokio::time::timeout(Duration::from_secs(2), l.accept())
+                .await.expect("loopback accept timed out").expect("loopback accept failed");
+            let mut all = Vec::new();
             let mut b = [0u8; 8192];
-            while let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(400), s.read(&mut b)).await {
-                if n == 0 { break; }
-                g2.lock().push(b[..n].to_vec());
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => all.extend_from_slice(&b[..n]),
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                    Ok(Err(e)) => panic!("loopback read failed: {e}"),
+                    Err(_) => panic!("loopback read timed out after {} bytes", all.len()),
+                }
             }
-        });
+            all
+        };
         let sni = "kws2.mytgproxy.com";
-        let _ = crate::ws::ws_connect_explicit("127.0.0.1", sni, "/apiws", Duration::from_millis(500), None, true, true).await;
-        let chunks = got.lock().clone();
-        let all: Vec<u8> = chunks.concat();
+        let (all, result) = tokio::join!(
+            capture,
+            crate::ws::ws_connect_explicit("127.0.0.1", sni, "/apiws", Duration::from_millis(500), None, true, true),
+        );
+        let client_error = result.as_ref().err().map(|e| e.compact());
         // Разбираем TLS-рекорды: должно быть минимум два handshake-рекорда,
         // и ни один не содержит имя целиком.
         let mut recs = Vec::new();
@@ -1186,7 +1196,7 @@ mod tests {
             recs.push((all[i], all[i + 5..i + 5 + l].to_vec()));
             i += 5 + l;
         }
-        assert!(recs.len() >= 2, "рекордов: {}", recs.len());
+        assert!(recs.len() >= 2, "рекордов: {}; bytes: {}; client error: {:?}", recs.len(), all.len(), client_error);
         assert!(recs[0].0 == 0x16 && recs[1].0 == 0x16);
         assert!(recs.iter().all(|(_, p)| !p.windows(sni.len()).any(|w| w == sni.as_bytes())));
         let joined: Vec<u8> = recs[0].1.iter().chain(recs[1].1.iter()).copied().collect();
