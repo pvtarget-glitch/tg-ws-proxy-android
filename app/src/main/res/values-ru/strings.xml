@@ -112,7 +112,7 @@
     <string name="update_new_tag_title">Найден новый tag</string>
     <string name="update_available_title">Доступно обновление</string>
     <string name="update_new_tag_description">На GitHub обнаружен более новый tag %1$s. Похоже, опубликованный release ещё не догнал его.</string>
-    <string name="update_available_description">Доступна версия %1$s. Скачайте подходящий APK и подтвердите установку в Android.</string>
+    <string name="update_available_description">Доступна версия %1$s. Откройте официальную страницу релиза в браузере.</string>
     <string name="update_action">Обновить</string>
     <string name="later">Позже</string>
     <string name="background_request_failed">Не удалось запросить работу в фоне</string>
@@ -147,15 +147,6 @@
     <string name="diag_export">Экспорт JSON</string>
     <string name="diag_saved">Диагностический JSON сохранён</string>
     <string name="diag_back">Назад к журналу</string>
-    <string name="update_download_install">Скачать и установить обновление</string>
-    <string name="update_downloading">Скачивание обновления</string>
-    <string name="update_download_progress">Скачивание: %1$d%%</string>
-    <string name="update_ready">APK проверен. Нажмите «Установить обновление».</string>
-    <string name="update_install_permission">APK проверен. Android требует разрешение на установку из этого приложения. Если политика устройства запрещает установку, продолжить нельзя.</string>
-    <string name="update_open_permission">Открыть разрешения Android</string>
-    <string name="update_install_now">Установить обновление</string>
-    <string name="update_install_failed">Не удалось открыть установщик Android. Проверьте ограничения устройства.</string>
-    <string name="update_download_failed">Не удалось скачать или проверить APK. Проверьте соединение и подпись сборки.</string>
     <string name="update_release_page">Открыть страницу релиза</string>
-    <string name="update_no_compatible_apk">Для этого устройства нет подходящего APK.</string>
+    <string name="update_release_open_failed">Не удалось открыть страницу релиза.</string>
 </resources>

@@ -1767,36 +1767,36 @@ where
     let fallback_dst = resolve_fallback_target(dc, is_media, is_test);
     let mut worker_domains = CF_WORKER_DOMAINS.read().clone();
     let personal_worker = !worker_domains.is_empty();
-    let worker_only = is_media && !is_test && personal_worker;
+    let worker_first_media = is_media && !is_test && personal_worker;
     let skip_cf = is_media && !media_cf_enabled_for(CF_MEDIA.load(Ordering::Relaxed), personal_worker)
         && BUILTIN_DPI_PREFERENCE.load(Ordering::Relaxed) != 3;
     let media_cf_requested = is_media && !is_test
-        && (worker_only || (!skip_cf && CFPROXY_ENABLED.load(Ordering::Relaxed)));
-    if worker_only {
-        linfo!("ARCH MEDIA_CF event=worker_required dc={} configured_workers={} public_media_flag={}",
+        && (worker_first_media || (!skip_cf && CFPROXY_ENABLED.load(Ordering::Relaxed)));
+    if worker_first_media {
+        linfo!("ARCH MEDIA_CF event=worker_preferred dc={} configured_workers={} public_media_flag={}",
             dc, worker_domains.len(), CF_MEDIA.load(Ordering::Relaxed));
     }
     // Own a FIFO global permit for all media setup attempts and the whole
     // CF/Worker relay. A saturated queue is not an upstream failure.
     let mut media_cf_permit = if media_cf_requested {
         let queued_at = std::time::Instant::now();
-        if MEDIA_CF_GATE.available_permits(worker_only) == 0 {
+        if MEDIA_CF_GATE.available_permits(worker_first_media) == 0 {
             linfo!("ARCH MEDIA_CF event=queued dc={} max_global={}", dc,
-                crate::media_cf::media_concurrency_limit(worker_only));
+                crate::media_cf::media_concurrency_limit(worker_first_media));
         }
-        let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, worker_only, &cancel_token).await else {
+        let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, worker_first_media, &cancel_token).await else {
             return false;
         };
         STATS.cf_media_started.fetch_add(1, Ordering::Relaxed);
         linfo!("ARCH MEDIA_CF event=trial_start dc={} max_global={} queued_ms={}", dc,
-            crate::media_cf::media_concurrency_limit(worker_only), queued_at.elapsed().as_millis());
+            crate::media_cf::media_concurrency_limit(worker_first_media), queued_at.elapsed().as_millis());
         Some(permit)
     } else { None };
     if is_media {
         worker_domains.retain(|d| MEDIA_CF_GATE.route_available(dc, &format!("worker:{}", d), now_monotonic()));
     }
     let media_cf_allowed = !media_cf_requested || media_cf_permit.is_some();
-    let use_cf = !worker_only && CFPROXY_ENABLED.load(Ordering::Relaxed) && !is_test && !skip_cf && media_cf_allowed;
+    let use_cf = CFPROXY_ENABLED.load(Ordering::Relaxed) && !is_test && !skip_cf && media_cf_allowed;
     let ws_path = ws_path_for(is_test);
     let secure_port = if DISABLE_SECURE.load(Ordering::Relaxed) { 80 } else { 443 };
     // An explicitly selected CF strategy means the CF proxy, not the
@@ -1828,11 +1828,7 @@ where
                 label, dc, m_tag, worker_domain, fallback_dst
             );
             Some((ws, worker_domain))
-        } else {
-            let Some(path) = worker_ws_path(dc, is_media, &fallback_dst) else {
-                lwarn!("ARCH CF_WORKER event=unsupported_dc dc={} media={}", dc, is_media);
-                return false;
-            };
+        } else if let Some(path) = worker_ws_path(dc, is_media, &fallback_dst) {
             ldebug!("ARCH CF_WORKER event=route dc={} media={} path={}", dc, is_media,
                 "/apiws");
             let mut candidates = pools.cf_worker.available_domains(worker_domains.clone()).await;
@@ -1857,6 +1853,9 @@ where
             )
             .await
             .map(|(ws, target, _)| (ws, target.key))
+        } else {
+            lwarn!("ARCH CF_WORKER event=unsupported_dc dc={} media={}", dc, is_media);
+            None
         };
         if let Some((ws, worker_domain)) = worker_ws {
             let route = format!("worker:{}", worker_domain);
@@ -1888,9 +1887,20 @@ where
         }
     }
 
-    // Public CF media uses a separate HTTP preflight, before taking ownership
-    // of the local stream. The existing media permit covers both transports.
-    if use_cf && is_media && CF_MEDIA.load(Ordering::Relaxed) {
+    // Release the Worker lane before waiting for a public lane, so a
+    // group of Worker failures cannot deadlock the shared admission gate.
+    if worker_first_media && use_cf {
+        drop(media_cf_permit.take());
+        linfo!("ARCH MEDIA_CF event=worker_setup_failed dc={} fallback=public_ws", dc);
+        let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, false, &cancel_token).await else {
+            return false;
+        };
+        media_cf_permit = Some(permit);
+    }
+
+    // Public H2 remains opt-in when no personal Worker is configured.
+    // A failed Worker setup falls back directly to the existing public WS.
+    if use_cf && is_media && !personal_worker && CF_MEDIA.load(Ordering::Relaxed) {
         if let Some(permit) = media_cf_permit.as_ref() {
             if permit.public_h2_available(now_monotonic()) {
                 let setup = tokio::select! {
@@ -1967,11 +1977,10 @@ where
     }
     drop(media_cf_permit);
 
-    // A configured personal Worker is the required media route. If its
-    // connection failed, let the client reconnect rather than silently
-    // forwarding media to a public relay or a known failing DC IP.
-    if worker_only {
-        linfo!("ARCH MEDIA_CF event=worker_unavailable dc={} action=retry_client_no_direct_tcp", dc);
+    // If both permitted WS setups failed, do not replay payload or
+    // force a direct TCP connection for configured Worker media.
+    if worker_first_media {
+        linfo!("ARCH MEDIA_CF event=ws_routes_unavailable dc={} action=retry_client_no_direct_tcp", dc);
         return false;
     }
 
@@ -2281,17 +2290,9 @@ async fn serve_core<R, W>(
     let now = now_monotonic();
     let ws_path = ws_path_for(is_test_dc);
 
-    // HTTP media uses native packet framing rather than a WS relay init.
-    // Once client data is consumed, never retry it through another route.
-    let personal_domains = CF_WORKER_DOMAINS.read().clone();
-    if !is_test_dc && is_media && !personal_domains.is_empty() {
-        crate::cf_h2::bridge(conn_read, conn_write, clt_decryptor, clt_encryptor,
-            proto_int, dc, personal_domains, cancel_token).await;
-        return;
-    }
-
-    // Ordinary chats retain the proven Worker WebSocket route.
-    if !is_test_dc && !personal_domains.is_empty() {
+    // A configured Worker uses the existing WebSocket bridge for both
+    // session types. Never consume a media packet for an HTTP preflight.
+    if !is_test_dc && personal_worker_configured() {
         let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
         do_fallback(
             pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,

@@ -123,14 +123,14 @@ pub async fn probe_cf_worker(domain: &str) -> String {
         };
         (ok, detail, elapsed_ms)
     }
-    let (chat, media) = tokio::join!(probe(domain, false), crate::cf_h2::probe(domain, 2));
+    let (chat, media) = tokio::join!(probe(domain, false), probe(domain, true));
     serde_json::json!({
         "ok": chat.0 && media.0,
         "detail": format!("chat: {}; media: {}", chat.1, media.1),
         "elapsed_ms": chat.2.max(media.2),
         "chat": {"ok": chat.0, "detail": chat.1, "elapsed_ms": chat.2},
         "media": {"ok": media.0, "detail": media.1, "elapsed_ms": media.2},
-        "scope": "chat_ws_and_media_upstream_head_only", "full_media_download_verified": false
+        "scope": "chat_and_media_websocket_handshake_only", "full_media_download_verified": false
     }).to_string()
 }
 

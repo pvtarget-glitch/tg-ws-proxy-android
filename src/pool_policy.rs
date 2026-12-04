@@ -15,9 +15,9 @@ pub fn refill_backoff_secs(failures: u32, configured_max: f64) -> f64 {
 
 /// Time limit for reusing an *idle* websocket. We cannot safely probe
 /// the TLS stream with an application read: it might consume live relay data.
-/// A short media lifetime reduces the stale-socket window without touching
-/// active media sessions or sending extra protocol frames.
-pub const MEDIA_IDLE_REUSE_MAX_SECS: f64 = 8.0;
+/// Media can reuse idle sockets for up to 90 seconds; locally closed
+/// sockets remain ineligible. This does not change active-session expiry.
+pub const MEDIA_IDLE_REUSE_MAX_SECS: f64 = 90.0;
 pub const REGULAR_IDLE_REUSE_MAX_SECS: f64 = 45.0;
 
 pub fn idle_reuse_max_secs(is_media: bool) -> f64 {
@@ -52,10 +52,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_media_expires_before_regular_and_closed_is_never_reused() {
-        assert!(pool_entry_reusable(5.0, true, false));
-        assert!(!pool_entry_reusable(11.4, true, false));
-        assert!(pool_entry_reusable(11.4, false, false));
+    fn idle_media_expires_at_90_seconds_and_closed_is_never_reused() {
+        assert!(pool_entry_reusable(89.999, true, false));
+        assert!(!pool_entry_reusable(90.0, true, false));
+        assert!(pool_entry_reusable(44.999, false, false));
+        assert!(!pool_entry_reusable(45.0, false, false));
         assert!(!pool_entry_reusable(1.0, false, true));
         assert!(!pool_entry_reusable(f64::NAN, true, false));
     }

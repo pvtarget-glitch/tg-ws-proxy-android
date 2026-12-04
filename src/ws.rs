@@ -1547,7 +1547,7 @@ mod rc4_diagnostics_tests {
     #[test]
     fn direct_backpressure_has_own_error_class() {
         assert_eq!(error_class(&WsError::Busy), "direct_dial_busy");
-        assert_eq!(MAX_PARALLEL_DIRECT_WS, 4);
+        assert_eq!(MAX_PARALLEL_DIRECT_WS, 12);
     }
 }
 

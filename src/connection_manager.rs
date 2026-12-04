@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub const MAX_PARALLEL_DIRECT_WS: usize = 4;
+pub const MAX_PARALLEL_DIRECT_WS: usize = 12;
 pub const MAX_BACKGROUND_DIRECT_WS: usize = 2;
-pub const CLIENT_QUEUE_TIMEOUT: Duration = Duration::from_millis(1000);
+pub const CLIENT_QUEUE_TIMEOUT: Duration = Duration::from_secs(4);
 pub const BACKGROUND_QUEUE_TIMEOUT: Duration = Duration::from_millis(2500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

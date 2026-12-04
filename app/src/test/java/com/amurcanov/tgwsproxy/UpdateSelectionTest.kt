@@ -4,18 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class UpdateSelectionTest {
-    @Test fun prefersArm64AndFallsBackToUniversal() {
-        assertEquals(listOf("tg-ws-proxy-android-1.2.6.1-v8a-minsdk24.apk",
-            "tg-ws-proxy-android-1.2.6.1-v7a-minsdk21.apk",
-            "tg-ws-proxy-android-1.2.6.1-universal.apk"),
-            assetNames("v1.2.6.1", listOf("arm64-v8a", "armeabi-v7a"), 31))
-    }
-    @Test fun respectsSdkAndAbi() {
-        assertEquals(listOf("tg-ws-proxy-android-1.2.6.1-v7a-minsdk21.apk",
-            "tg-ws-proxy-android-1.2.6.1-universal.apk"),
-            assetNames("v1.2.6.1", listOf("armeabi-v7a"), 23))
-        assertTrue(assetNames("v1.2.6.1", listOf("x86_64"), 35).isEmpty())
-        assertTrue(assetNames("v1.2.6.1-rc1", listOf("arm64-v8a"), 31).isEmpty())
+    @Test fun acceptsOnlyTheExpectedStableReleasePage() {
+        val page = "$UPDATE_REPO_URL/releases/tag/v1.2.7.2"
+        assertEquals(page, validatedReleaseUrl("v1.2.7.2", page))
+        assertNull(validatedReleaseUrl("v1.2.7.2", "https://example.org/"))
+        assertNull(validatedReleaseUrl("v1.2.7.2", "$UPDATE_REPO_URL/releases/download/v1.2.7.2/app.apk"))
+        assertNull(validatedReleaseUrl("v1.2.7.2-rc1", "$UPDATE_REPO_URL/releases/tag/v1.2.7.2-rc1"))
+        assertNull(validatedReleaseUrl("v1.2.7.2", "$UPDATE_REPO_URL/releases/tag/v1.2.7.1"))
     }
     @Test fun stableSupersedesSameVersionRc() {
         assertTrue(isNewerVersion("1.2.6.0-rc6", "v1.2.6.0"))
