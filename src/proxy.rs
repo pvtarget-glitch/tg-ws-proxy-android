@@ -1751,6 +1751,7 @@ pub async fn do_fallback<R, W>(
     dc: i32,
     is_test: bool,
     is_media: bool,
+    proto: u32,
     splitter: Option<MsgSplitter>,
     clt_dec: &TrackedStream,
     clt_enc: &TrackedStream,
@@ -1884,6 +1885,42 @@ where
             }
             ws.close().await;
             // No client bytes have been consumed; continue to the next transport.
+        }
+    }
+
+    // Public CF media uses a separate HTTP preflight, before taking ownership
+    // of the local stream. The existing media permit covers both transports.
+    if use_cf && is_media && CF_MEDIA.load(Ordering::Relaxed) {
+        if let Some(permit) = media_cf_permit.as_ref() {
+            if permit.public_h2_available(now_monotonic()) {
+                let setup = tokio::select! {
+                    _ = cancel_token.cancelled() => return false,
+                    result = crate::cf_h2::prepare_public(dc, ordered_cf_domains(dc, true)) => result,
+                };
+                match setup {
+                    Ok(prepared) => {
+                        let outcome = crate::cf_h2::bridge_public(
+                            conn_read, conn_write, clt_dec.clone_state(), clt_enc.clone_state(),
+                            proto, dc, prepared, cancel_token,
+                        ).await;
+                        if let Err(reason) = outcome {
+                            if crate::cf_h2::public_relay_failure(&reason) {
+                                permit.public_h2_failed(now_monotonic());
+                                linfo!("ARCH HTTP_MEDIA event=public_cooldown dc={} seconds=30 reason={} fallback=next_session", dc, reason);
+                            }
+                        }
+                        // A POST may already have reached the upstream.
+                        // Let the client reconnect; do not replay payload over WS.
+                        return true;
+                    }
+                    Err(reason) => {
+                        permit.public_h2_failed(now_monotonic());
+                        linfo!("ARCH HTTP_MEDIA event=public_cooldown dc={} seconds=30 reason={} fallback=ws", dc, reason);
+                    }
+                }
+            } else {
+                ldebug!("ARCH HTTP_MEDIA event=public_cooldown_skip dc={} fallback=ws", dc);
+            }
         }
     }
 
@@ -2258,7 +2295,7 @@ async fn serve_core<R, W>(
         let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
         do_fallback(
             pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
-            is_media, splitter_fb, &clt_decryptor, &clt_encryptor,
+            is_media, proto_int, splitter_fb, &clt_decryptor, &clt_encryptor,
             &tg_encryptor, &tg_decryptor, cancel_token,
         ).await;
         return;
@@ -2308,7 +2345,7 @@ async fn serve_core<R, W>(
         let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
         do_fallback(
             pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
-            is_media, splitter_fb, &clt_decryptor, &clt_encryptor,
+            is_media, proto_int, splitter_fb, &clt_decryptor, &clt_encryptor,
             &tg_encryptor, &tg_decryptor, cancel_token,
         ).await;
         return;
@@ -2353,7 +2390,7 @@ async fn serve_core<R, W>(
         let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
         do_fallback(
             pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
-            is_media, splitter_fb, &clt_decryptor, &clt_encryptor,
+            is_media, proto_int, splitter_fb, &clt_decryptor, &clt_encryptor,
             &tg_encryptor, &tg_decryptor, cancel_token,
         ).await;
         return;
@@ -2366,7 +2403,7 @@ async fn serve_core<R, W>(
         let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
         do_fallback(
             pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
-            is_media, splitter_fb, &clt_decryptor, &clt_encryptor,
+            is_media, proto_int, splitter_fb, &clt_decryptor, &clt_encryptor,
             &tg_encryptor, &tg_decryptor, cancel_token,
         ).await;
         return;
@@ -2384,7 +2421,7 @@ async fn serve_core<R, W>(
         let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
         do_fallback(
             pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
-            is_media, splitter_fb, &clt_decryptor, &clt_encryptor,
+            is_media, proto_int, splitter_fb, &clt_decryptor, &clt_encryptor,
             &tg_encryptor, &tg_decryptor, cancel_token,
         ).await;
         return;
@@ -2453,6 +2490,7 @@ async fn serve_core<R, W>(
                 dc,
                 is_test_dc,
                 is_media,
+                proto_int,
                 splitter,
                 &clt_decryptor,
                 &clt_encryptor,
@@ -2598,6 +2636,7 @@ async fn serve_core<R, W>(
             dc,
             is_test_dc,
             is_media,
+            proto_int,
             splitter_fb,
             &clt_decryptor,
             &clt_encryptor,
@@ -2658,6 +2697,7 @@ async fn serve_core<R, W>(
                     dc,
                     is_test_dc,
                     is_media,
+                    proto_int,
                     splitter_fb,
                     &clt_decryptor,
                     &clt_encryptor,
@@ -2683,6 +2723,7 @@ async fn serve_core<R, W>(
                         dc,
                         is_test_dc,
                         is_media,
+                        proto_int,
                         splitter_fb,
                         &clt_decryptor,
                         &clt_encryptor,

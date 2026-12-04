@@ -26,6 +26,7 @@ pub enum GateReject {
 #[derive(Default)]
 struct Slot {
     routes: HashMap<String, RouteHealth>,
+    public_h2_cooldown_until: f64,
 }
 
 #[derive(Default)]
@@ -155,6 +156,20 @@ pub struct MediaCfPermit<'a> {
 }
 
 impl MediaCfPermit<'_> {
+    /// Public HTTP setup/relay health is independent of WS route penalties.
+    pub(crate) fn public_h2_available(&self, now: f64) -> bool {
+        let slots = self.gate.slots.lock();
+        self.generation == self.gate.generation.load(Ordering::SeqCst)
+            && slots.get(&self.dc).is_none_or(|s| now >= s.public_h2_cooldown_until)
+    }
+
+    pub(crate) fn public_h2_failed(&self, now: f64) {
+        let mut slots = self.gate.slots.lock();
+        if self.generation != self.gate.generation.load(Ordering::SeqCst) { return; }
+        let slot = slots.entry(self.dc).or_default();
+        slot.public_h2_cooldown_until = slot.public_h2_cooldown_until.max(now + 30.0);
+    }
+
     /// A failed payload exchange penalizes only this domain and transport.
     /// The permit still owns the DC concurrency slot until the relay ends.
     pub fn record_route(&self, route: &str, now: f64, failed: bool) -> f64 {
@@ -194,6 +209,24 @@ impl MediaCfPermit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_h2_cooldown_is_dc_scoped_and_reset_safe() {
+        let gate = MediaCfGate::default();
+        let a = gate.acquire(2, 0.0).unwrap();
+        let b = gate.acquire(4, 0.0).unwrap();
+        assert!(a.public_h2_available(1.0));
+        a.public_h2_failed(1.0);
+        assert!(!a.public_h2_available(30.999));
+        assert!(a.public_h2_available(31.0));
+        assert!(b.public_h2_available(2.0));
+        assert!(gate.route_available(2, "cf:example.co.uk", 2.0));
+        gate.reset();
+        a.public_h2_failed(50.0);
+        drop(a);
+        let fresh = gate.acquire(2, 50.0).unwrap();
+        assert!(fresh.public_h2_available(50.0));
+    }
 
     #[test]
     fn failed_short_session_is_only_heuristic() {

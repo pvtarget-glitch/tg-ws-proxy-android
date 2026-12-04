@@ -2,6 +2,7 @@
 //! Flowseal cf_h2 transport design, with a shared HTTP/2 TLS client.
 //! Only retry connection establishment failures, never ambiguous POST timeouts.
 //! The Worker-to-Telegram fetch remains a separate upstream hop.
+//! Public CF and personal Worker endpoints use distinct preflight contracts.
 use crate::config::{DC_OVERRIDES, PROTO_TAG_ABRIDGED, PROTO_TAG_SECURE, STATS};
 use crate::crypto::TrackedStream;
 use crate::{ldebug, linfo};
@@ -17,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 const MAX_PACKET: usize = 4 * 1024 * 1024;
 const MAX_PENDING: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const PUBLIC_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+const PUBLIC_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 static REQUEST_LANES: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(12)));
 static CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
     reqwest::Client::builder()
@@ -43,6 +46,18 @@ fn endpoint(domain: &str, dc: i32, secure: bool) -> Option<reqwest::Url> {
     (url.host_str() == Some(domain)).then_some(url)
 }
 
+fn public_endpoint(domain: &str, dc: i32) -> Option<reqwest::Url> {
+    if !crate::config::DC_DEFAULT_IPS.contains_key(&dc)
+        || domain.is_empty() || domain.len() > 245
+        || !domain.split('.').all(|l| !l.is_empty() && l.len() <= 63
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')) {
+        return None;
+    }
+    let host = format!("kws{dc}.{domain}");
+    let url = reqwest::Url::parse(&format!("https://{host}/api")).ok()?;
+    (url.host_str() == Some(host.as_str())).then_some(url)
+}
+
 // Match upstream's TLS requirement for media HTTP, independently of WS.
 fn preferred_ports() -> [bool; 1] { [true] }
 
@@ -66,13 +81,16 @@ fn mark_429(domain: &str, response: &reqwest::Response) {
     crate::cfproxy::mark_cfproxy_429_cooldown(domain, &err);
 }
 
-async fn probe_url(client: &reqwest::Client, domain: &str, url: &reqwest::Url)
+async fn probe_url(client: &reqwest::Client, domain: &str, url: &reqwest::Url, worker: bool)
     -> Result<(), String> {
     let response = client.head(url.clone()).timeout(Duration::from_secs(5))
         .send().await.map_err(|e| if e.is_timeout() { "head_timeout" } else { "head_connect" }.to_string())?;
     if response.version() != reqwest::Version::HTTP_2 { return Err("head_http_version_not_h2".into()); }
     let status = response.status().as_u16();
     if status == 429 { mark_429(domain, &response); }
+    if !worker {
+        return if accepts_preflight(status) { Ok(()) } else { Err(format!("head_status_{status}_source_cf")) };
+    }
     let marker = response.headers().get("x-worker-media-transport")
         .and_then(|v| v.to_str().ok());
     let source = response.headers().get("x-worker-result-source")
@@ -94,7 +112,7 @@ async fn select_url(client: &reqwest::Client, domain: &str, dc: i32)
             return Err("http_429_cooldown".into());
         }
         let Some(url) = endpoint(domain, dc, secure) else { continue; };
-        match probe_url(client, domain, &url).await {
+        match probe_url(client, domain, &url, true).await {
             Ok(()) => return Ok(url),
             Err(e) => {
                 ldebug!("ARCH HTTP_MEDIA event=probe_failed dc={} port={} reason={}", dc,
@@ -118,6 +136,50 @@ pub async fn probe(domain: &str, dc: i32) -> (bool, String, u64) {
         Ok(url) => (true, format!("upstream_head_accepted_port_{}", url.port_or_known_default().unwrap_or(0)), ms),
         Err(s) => (false, s, ms),
     }
+}
+
+pub(crate) struct PreparedMedia {
+    client: reqwest::Client,
+    domain: String,
+    url: reqwest::Url,
+}
+
+/// Setup is bounded as a whole; no local payload is read until it succeeds.
+pub(crate) async fn prepare_public(dc: i32, domains: Vec<String>) -> Result<PreparedMedia, String> {
+    let client = CLIENT.as_ref().cloned().ok_or_else(|| "client_unavailable".to_string())?;
+    tokio::time::timeout(PUBLIC_SETUP_TIMEOUT, async {
+        let mut failure = "no_public_endpoint".to_string();
+        for domain in domains {
+            if crate::config::is_personal_worker(&domain)
+                || crate::cfproxy::cfproxy_429_cooldown_remaining(&domain) > Duration::ZERO { continue; }
+            let Some(url) = public_endpoint(&domain, dc) else { continue; };
+            match probe_url(&client, &domain, &url, false).await {
+                Ok(()) => return Ok(PreparedMedia { client: client.clone(), domain, url }),
+                Err(e) => {
+                    ldebug!("ARCH HTTP_MEDIA event=public_probe_failed dc={} reason={}", dc, e);
+                    failure = e;
+                }
+            }
+        }
+        Err(failure)
+    }).await.map_err(|_| "public_setup_timeout".to_string())?
+}
+
+pub(crate) async fn bridge_public<R, W>(
+    reader: R, writer: W, clt_dec: TrackedStream, clt_enc: TrackedStream,
+    proto: u32, dc: i32, prepared: PreparedMedia, cancel: CancellationToken,
+) -> Result<(), String>
+where R: AsyncReadExt + Unpin + Send + 'static,
+      W: AsyncWriteExt + Unpin + Send + 'static {
+    bridge_selected(reader, writer, clt_dec, clt_enc, proto, dc, prepared,
+        None, PUBLIC_REQUEST_TIMEOUT, "public_cf", cancel).await
+}
+
+pub(crate) fn public_relay_failure(reason: &str) -> bool {
+    reason.starts_with("http_") || reason.starts_with("upstream_transport_error_")
+        || matches!(reason, "unexpected_html" | "response_too_large" |
+            "response_length_mismatch" | "response_alignment" | "invalid_response_frame"
+            | "post_http_version_not_h2")
 }
 
 async fn read_clear<R: AsyncReadExt + Unpin>(
@@ -180,14 +242,14 @@ fn frame_reply(body: &[u8], proto: u32) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-async fn post(client: reqwest::Client, url: reqwest::Url, domain: String, body: Vec<u8>)
+async fn post(client: reqwest::Client, url: reqwest::Url, domain: String, body: Vec<u8>, request_timeout: Duration)
     -> Result<Vec<u8>, String> {
     if crate::cfproxy::cfproxy_429_cooldown_remaining(&domain) > Duration::ZERO {
         return Err("http_429_cooldown".into());
     }
     // One deadline for the original request, a connection-only retry,
     // and reading the complete response. Never replay a possibly sent body.
-    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + request_timeout;
     let mut attempt = 0;
     let mut response = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -216,6 +278,7 @@ async fn post(client: reqwest::Client, url: reqwest::Url, domain: String, body: 
     let source = match response.headers().get("x-worker-result-source").and_then(|v| v.to_str().ok()) {
         Some("telegram") => "telegram",
         Some("worker") => "worker",
+        _ if url.path() == "/api" => "cf_proxy",
         _ => "unknown",
     };
     ldebug!("ARCH HTTP_MEDIA event=http_status status={} source={} version=h2", status, source);
@@ -257,7 +320,7 @@ struct Reply {
 /// decoder has already consumed the 64-byte client handshake. HTTP uses the
 /// native packet body, not the obfuscated upstream WS initialization.
 pub async fn bridge<R, W>(
-    mut reader: R, mut writer: W, mut clt_dec: TrackedStream, mut clt_enc: TrackedStream,
+    mut reader: R, writer: W, mut clt_dec: TrackedStream, clt_enc: TrackedStream,
     proto: u32, dc: i32, domains: Vec<String>, cancel: CancellationToken,
 ) where R: AsyncReadExt + Unpin + Send + 'static,
         W: AsyncWriteExt + Unpin + Send + 'static {
@@ -289,14 +352,26 @@ pub async fn bridge<R, W>(
         ldebug!("ARCH HTTP_MEDIA event=route_unavailable dc={} reason={}", dc, failure);
         return;
     };
-    linfo!("ARCH HTTP_MEDIA event=start dc={} transport={} port={} version=h2 max_pending={}", dc,
-        url.scheme(), url.port_or_known_default().unwrap_or(0), MAX_PENDING);
+    let _ = bridge_selected(reader, writer, clt_dec, clt_enc, proto, dc,
+        PreparedMedia { client, domain, url }, Some(first), REQUEST_TIMEOUT, "personal_worker", cancel).await;
+}
+
+async fn bridge_selected<R, W>(
+    mut reader: R, mut writer: W, mut clt_dec: TrackedStream, mut clt_enc: TrackedStream,
+    proto: u32, dc: i32, prepared: PreparedMedia, first: Option<(Vec<u8>, bool)>,
+    request_timeout: Duration, route: &'static str, cancel: CancellationToken,
+) -> Result<(), String>
+where R: AsyncReadExt + Unpin + Send + 'static,
+      W: AsyncWriteExt + Unpin + Send + 'static {
+    let PreparedMedia { client, domain, url } = prepared;
+    linfo!("ARCH HTTP_MEDIA event=start dc={} route={} transport={} port={} version=h2 max_pending={}", dc,
+        route, url.scheme(), url.port_or_known_default().unwrap_or(0), MAX_PENDING);
     STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
     let per_session = Arc::new(Semaphore::new(MAX_PENDING));
     let (tx, mut rx) = mpsc::channel::<Reply>(MAX_PENDING);
     let upload = async move {
         let mut requests = JoinSet::new();
-        let mut first = Some(first);
+        let mut first = first;
         loop {
             let (body, quick) = match first.take() {
                 Some(packet) => packet,
@@ -315,7 +390,7 @@ pub async fn bridge<R, W>(
             let domain = domain.clone();
             requests.spawn(async move {
                 let started = std::time::Instant::now();
-                let result = post(client, url, domain, body).await;
+                let result = post(client, url, domain, body, request_timeout).await;
                 linfo!("ARCH HTTP_MEDIA event=response dc={} up={} down={} quick={} elapsed_ms={} status={}",
                     dc, size, result.as_ref().map(|b| b.len()).unwrap_or(0), quick,
                     started.elapsed().as_millis(), match result.as_ref() {
@@ -351,7 +426,9 @@ pub async fn bridge<R, W>(
         r = upload => r,
         r = download => r,
     };
-    linfo!("ARCH HTTP_MEDIA event=end dc={} reason={}", dc, result.err().unwrap_or_else(|| "closed".into()));
+    linfo!("ARCH HTTP_MEDIA event=end dc={} route={} reason={}", dc, route,
+        result.as_ref().err().map(String::as_str).unwrap_or("closed"));
+    result
 }
 
 #[cfg(test)]
@@ -375,6 +452,17 @@ mod tests {
         assert!(endpoint("test.example/path", 2, true).is_none());
         assert!(endpoint("test.example", 9, true).is_none());
     }
+    #[test]
+    fn public_endpoint_is_tls_api_without_worker_query() {
+        let url = public_endpoint("example.co.uk", 2).unwrap();
+        assert_eq!(url.as_str(), "https://kws2.example.co.uk/api");
+        assert!(public_endpoint("example.co.uk/path", 2).is_none());
+        assert!(public_endpoint("example.co.uk", 99).is_none());
+        assert!(public_relay_failure("http_timeout"));
+        assert!(public_relay_failure("upstream_transport_error_-404"));
+        assert!(!public_relay_failure("client_read_UnexpectedEof"));
+    }
+
     #[test]
     fn response_prefixes_and_bounds() {
         let body = vec![1; 508];
