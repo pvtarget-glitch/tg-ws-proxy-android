@@ -100,6 +100,7 @@ pub const DC_FAIL_COOLDOWN: f64 = 60.0;
 pub const WS_FAIL_TIMEOUT: f64 = 2.0;
 // Прямой WS-коннект при отсутствии cooldown — 5.0 как в оригинале.
 pub const WS_DIRECT_TIMEOUT: f64 = 5.0;
+pub const WS_MOBILE_DIRECT_TIMEOUT: f64 = 1.5;
 
 // proxy/utils.py — MTProto handshake layout
 pub const HANDSHAKE_LEN: usize = 64;

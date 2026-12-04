@@ -1175,16 +1175,9 @@ where
 
             let generation = if watch_chat { pending_up.lock().await.generation } else { 0 };
             let (send_err, sent) = if let Some(sp) = splitter.as_mut() {
-                let parts = if is_media {
-                    sp.split_first_media(chunk)
-                } else {
-                    sp.split(chunk)
-                };
-                // The first complete media packet has been framed; no further
-                // splitter buffering or per-packet WS writes for this session.
-                if is_media && !parts.is_empty() {
-                    splitter = None;
-                }
+                // TCP read boundaries are not MTProto packet boundaries.
+                // Keep one complete MTProto packet per WS message.
+                let parts = sp.split(chunk);
                 if parts.len() > 1 {
                     (ws_up.send_batch(&parts).await.is_err(), true)
                 } else if parts.len() == 1 {
@@ -2554,6 +2547,11 @@ async fn serve_core<R, W>(
         WS_FAIL_TIMEOUT
     } else {
         WS_DIRECT_TIMEOUT
+    };
+    let ws_timeout = if !background_direct_pool_allowed() && !is_test_dc && !media_direct_only {
+        ws_timeout.min(WS_MOBILE_DIRECT_TIMEOUT)
+    } else {
+        ws_timeout
     };
 
     let domains = ws_domains(dc, is_media);
