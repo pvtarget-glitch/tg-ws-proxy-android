@@ -326,14 +326,22 @@ async fn race_media(
     let primary = preferred_secure(group);
     let personal = is_worker_group(group) && personal_worker_configured();
     let worker_generation = crate::cfproxy::personal_port_generation();
+    let auto = CF_AUTO_MODE.load(Ordering::Relaxed);
+    let public_media = group == GROUP_CF_MEDIA;
+    let mut tls_timed_out = false;
     let modes = if personal && !crate::cfproxy::personal_worker_plain_allowed() {
         vec![true]
     } else if personal {
         vec![primary, !primary]
-    } else if CF_AUTO_MODE.load(Ordering::Relaxed) {
+    } else if auto || (public_media && primary) {
         vec![primary, !primary]
     } else { vec![primary] };
     for secure in modes {
+        // A public media TLS timeout permits the requested plain fallback
+        // even when an explicit TLS profile disabled general port racing.
+        if public_media && primary && !secure && !auto && !tls_timed_out {
+            break;
+        }
         for target in targets {
             if personal && !crate::cfproxy::personal_worker_available(&target.key) { continue; }
             // Recheck because another session can fail while this one dials.
@@ -382,6 +390,15 @@ async fn race_media(
                     }
                     ldebug!("ARCH MEDIA_CF event=route_dial_failed group={} domain={} error={}",
                         group, target.key, e.compact());
+                    if public_media && secure && matches!(&e, WsError::Timeout) {
+                        // Do not spend the remaining budget serially probing
+                        // TLS on every public domain. The other port has its
+                        // own health and rate-limit checks.
+                        tls_timed_out = true;
+                        HEALTH.lock().preferred.insert(GROUP_CF_MEDIA, false);
+                        linfo!("ARCH CF_ROUTE event=public_media_port_switch from=443 to=80 reason=tls_timeout domain={}", target.key);
+                        break;
+                    }
                 }
             }
         }
@@ -1015,6 +1032,30 @@ mod tests {
         DISABLE_SECURE.store(disable_secure, Ordering::SeqCst);
         CF_AUTO_MODE.store(true, Ordering::SeqCst);
         CF_DPI_SPLIT.store(false, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn public_media_first_tls_timeout_switches_ports_and_remembers() {
+        let _g = SERIAL.lock().await;
+        setup(false);
+        let net = start_net(Mode::Hang, Mode::Ws).await;
+        let candidates = targets(5);
+        let (_, target, secure) = race_media(&candidates, "/apiws", GROUP_CF_MEDIA, "test").await
+            .expect("public media should fall back to port 80");
+        assert!(!secure);
+        assert_eq!(target.key, candidates[0].key);
+        assert!(!preferred_secure(GROUP_CF_MEDIA));
+        {
+            let health = HEALTH.lock();
+            let now = Instant::now();
+            assert!(public_timeout_active(&health, GROUP_CF_MEDIA, &candidates[0].key, true, now));
+            assert!(!public_timeout_active(&health, GROUP_CF_MEDIA, &candidates[1].key, true, now));
+        }
+        let (_, _, secure) = race_media(&candidates, "/apiws", GROUP_CF_MEDIA, "test").await
+            .expect("next public media session should start on port 80");
+        assert!(!secure);
+        assert_eq!(net.hits.lock().len(), 2);
+        reset();
     }
 
     #[tokio::test]
