@@ -3,7 +3,7 @@ use crate::ws::{is_http_status_error, ws_connect_once, RawWebSocket, WsError};
 use crate::{ldebug, lerror, linfo, lwarn};
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -14,27 +14,95 @@ static CFPROXY_SEM: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(CFPROXY_GLOBAL
 // Domain decoding
 // ---------------------------------------------------------------------------
 
-/// Probe the exact configured Worker hostname, never a public relay's
-/// kws-prefixed hostname when the user has configured a Worker.
-// A successful chat WebSocket handshake teaches the next chat connection
-// which port to start with. Media HTTP uses its own transport preference.
-// Zero means no observed success in the current network/proxy session.
-static PERSONAL_CHAT_PORT: AtomicU16 = AtomicU16::new(0);
+// Worker port preference and payload-failure cooldown are scoped to a
+// network/configuration generation, shared by chat and media.
+const PERSONAL_PLAIN_COOLDOWN: Duration = Duration::from_secs(120);
 
-pub fn personal_chat_secure() -> Option<bool> {
-    match PERSONAL_CHAT_PORT.load(Ordering::Relaxed) {
-        443 => Some(true),
-        80 => Some(false),
-        _ => None,
+#[derive(Default)]
+struct PersonalPortHealth {
+    preferred: Option<bool>,
+    plain_until: Option<Instant>,
+    generation: u64,
+}
+
+impl PersonalPortHealth {
+    fn plain_allowed(&self, now: Instant) -> bool {
+        self.plain_until.is_none_or(|until| now >= until)
+    }
+
+    fn remember(&mut self, secure: bool, now: Instant) {
+        if secure || self.plain_allowed(now) {
+            self.preferred = Some(secure);
+        }
+    }
+
+    fn observe(&mut self, generation: u64, secure: bool, up: i64, down: i64, now: Instant) -> bool {
+        if generation != self.generation || secure || up <= 500 || down != 0 {
+            return false;
+        }
+        let until = now + PERSONAL_PLAIN_COOLDOWN;
+        self.plain_until = Some(self.plain_until.map_or(until, |old| old.max(until)));
+        self.preferred = Some(true);
+        true
+    }
+
+    fn reset(&mut self) {
+        self.preferred = None;
+        self.plain_until = None;
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
+static PERSONAL_PORT: Lazy<parking_lot::Mutex<PersonalPortHealth>> =
+    Lazy::new(|| parking_lot::Mutex::new(PersonalPortHealth::default()));
+
+pub fn personal_chat_secure() -> Option<bool> {
+    let state = PERSONAL_PORT.lock();
+    if !state.plain_allowed(Instant::now()) { Some(true) } else { state.preferred }
+}
+
+pub fn personal_worker_plain_allowed() -> bool {
+    PERSONAL_PORT.lock().plain_allowed(Instant::now())
+}
+
+pub fn personal_port_generation() -> u64 {
+    PERSONAL_PORT.lock().generation
+}
+
 pub fn remember_personal_chat_port(secure: bool) {
-    PERSONAL_CHAT_PORT.store(if secure { 443 } else { 80 }, Ordering::Relaxed);
+    PERSONAL_PORT.lock().remember(secure, Instant::now());
+}
+
+pub fn record_personal_worker_outcome(generation: u64, secure: bool, up: i64, down: i64) -> bool {
+    PERSONAL_PORT.lock().observe(generation, secure, up, down, Instant::now())
 }
 
 pub fn reset_personal_chat_port() {
-    PERSONAL_CHAT_PORT.store(0, Ordering::Relaxed);
+    PERSONAL_PORT.lock().reset();
+}
+
+#[cfg(test)]
+mod personal_port_tests {
+    use super::*;
+
+    #[test]
+    fn zero_download_on_plain_marks_tls_preferred_for_120_seconds() {
+        let now = Instant::now();
+        let mut health = PersonalPortHealth::default();
+        health.remember(false, now);
+        assert!(!health.observe(0, false, 500, 0, now));
+        assert!(!health.observe(0, true, 501, 0, now));
+        assert!(!health.observe(0, false, 501, 1, now));
+        assert!(health.observe(0, false, 501, 0, now));
+        assert!(!health.plain_allowed(now + Duration::from_secs(119)));
+        health.remember(false, now + Duration::from_secs(1));
+        assert_eq!(health.preferred, Some(true));
+        assert!(health.plain_allowed(now + Duration::from_secs(120)));
+        health.reset();
+        assert!(health.plain_allowed(now));
+        assert!(!health.observe(0, false, 501, 0, now));
+        assert_eq!(health.preferred, None);
+    }
 }
 
 pub fn personal_worker_probe_host() -> Option<String> {

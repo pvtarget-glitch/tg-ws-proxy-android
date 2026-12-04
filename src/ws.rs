@@ -1143,7 +1143,9 @@ pub async fn ws_connect_cf(
     timeout: Duration,
     secure: bool,
 ) -> Result<RawWebSocket, WsError> {
-    let dpi = (secure && is_personal_worker(domain)) || CF_DPI_SPLIT.load(Ordering::Relaxed);
+    // Use standard TLS for a configured Worker rather than forcing split
+    // writes. The public CF transport keeps its existing preference.
+    let dpi = !(secure && is_personal_worker(domain)) && CF_DPI_SPLIT.load(Ordering::Relaxed);
     ws_connect_explicit(dial_addr, domain, path, timeout, None, secure, dpi).await
 }
 

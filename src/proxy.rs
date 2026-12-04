@@ -705,7 +705,9 @@ impl CfWorkerPool {
             let bucket = map.entry(dc).or_insert_with(VecDeque::new);
             let mut hit = None;
             while let Some(e) = bucket.pop_front() {
-                if now - e.created > CF_WORKER_POOL_MAX_AGE || e.ws.is_closed() {
+                if now - e.created > CF_WORKER_POOL_MAX_AGE || e.ws.is_closed()
+                    || (!e.ws.secure && is_personal_worker(&e.worker_domain)
+                        && !crate::cfproxy::personal_worker_plain_allowed()) {
                     let ws = e.ws;
                     tokio::spawn(async move {
                         ws.close().await;
@@ -942,6 +944,7 @@ pub fn is_http_transport(data: &[u8]) -> bool {
 /// Metadata only: no decrypted Telegram content or protocol keys.
 pub struct BridgeOutcome {
     pub elapsed: f64,
+    pub up_bytes: i64,
     pub down_bytes: i64,
     pub close_reason: String,
 }
@@ -1310,6 +1313,7 @@ where
     let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
     BridgeOutcome {
         elapsed,
+        up_bytes: up_bytes.load(Ordering::Relaxed),
         down_bytes: down_bytes.load(Ordering::Relaxed),
         close_reason,
     }
@@ -1817,6 +1821,7 @@ where
 
     // Шаг 1: worker-ws (без halves) — порт _cfproxy_worker_fallback.
     if use_worker {
+        let port_generation = crate::cfproxy::personal_port_generation();
         // A media relay uses a fresh Worker socket: the regular pool is keyed
         // by DC, not by media payload outcome or destination.
         let pooled = if is_media { None } else {
@@ -1858,9 +1863,12 @@ where
             None
         };
         if let Some((ws, worker_domain)) = worker_ws {
+            let secure = ws.secure;
+            let personal = is_personal_worker(&worker_domain);
             let route = format!("worker:{}", worker_domain);
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
-            if ws.send(relay_init).await.is_ok() {
+            if (secure || !personal || crate::cfproxy::personal_worker_plain_allowed())
+                && ws.send(relay_init).await.is_ok() {
                 let outcome = bridge_ws(
                     conn_read,
                     conn_write,
@@ -1873,9 +1881,15 @@ where
                     clt_enc.clone_state(),
                     tg_enc.clone_state(),
                     tg_dec.clone_state(),
-                    cancel_token,
+                    cancel_token.clone(),
                 )
                 .await;
+                if personal && !cancel_token.is_cancelled()
+                    && crate::cfproxy::record_personal_worker_outcome(
+                        port_generation, secure, outcome.up_bytes, outcome.down_bytes) {
+                    linfo!("ARCH CF_WORKER event=plain_payload_failure dc={} media={} up_bytes={} down_bytes={} cooldown_secs=120 preferred_port=443 classification=heuristic",
+                        dc, is_media, outcome.up_bytes, outcome.down_bytes);
+                }
                 record_media_cf_outcome(&mut media_cf_permit, dc, &route, &outcome);
                 return true;
             }

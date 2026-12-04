@@ -124,8 +124,11 @@ fn default_secure() -> bool {
 
 pub fn preferred_secure(group: &'static str) -> bool {
     if is_worker_group(group) && personal_worker_configured() {
+        if !crate::cfproxy::personal_worker_plain_allowed() {
+            return true;
+        }
         // A successful chat handshake overrides the initial strategy
-        // until proxy/network reset. HTTP media has an independent policy.
+        // until proxy/network reset, unless the payload cooldown is active.
         if group == GROUP_WORKER {
             if let Some(secure) = crate::cfproxy::personal_chat_secure() {
                 return secure;
@@ -284,13 +287,19 @@ async fn race_media(
     let deadline = tokio::time::Instant::now() + t.budget;
     let primary = preferred_secure(group);
     let personal = is_worker_group(group) && personal_worker_configured();
-    let modes = if personal {
+    let modes = if personal && !crate::cfproxy::personal_worker_plain_allowed() {
+        vec![true]
+    } else if personal {
         vec![primary, !primary]
     } else if CF_AUTO_MODE.load(Ordering::Relaxed) {
         vec![primary, !primary]
     } else { vec![primary] };
     for secure in modes {
         for target in targets {
+            // Recheck because another session can fail while this one dials.
+            if personal && !secure && !crate::cfproxy::personal_worker_plain_allowed() {
+                continue;
+            }
             if crate::cfproxy::cfproxy_429_cooldown_remaining(&target.key) > Duration::ZERO {
                 continue;
             }
@@ -300,7 +309,8 @@ async fn race_media(
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return None; }
             // Reserve part of the total budget for the fallback port.
-            let attempt_budget = if personal && secure == primary {
+            let attempt_budget = if personal && secure == primary
+                && crate::cfproxy::personal_worker_plain_allowed() {
                 remaining.min(t.attempt).min(t.budget / 2)
             } else { remaining.min(t.attempt * 2) };
             let result = tokio::time::timeout(
@@ -309,6 +319,10 @@ async fn race_media(
             ).await.unwrap_or(Err(WsError::Timeout));
             match result {
                 Ok(ws) => {
+                    if personal && !secure && !crate::cfproxy::personal_worker_plain_allowed() {
+                        let _ = tokio::time::timeout(Duration::from_millis(250), ws.close()).await;
+                        continue;
+                    }
                     mark_ok(group, &target.key, secure);
                     note_winner(group, secure, label);
                     return Some((ws, target.clone(), secure));
