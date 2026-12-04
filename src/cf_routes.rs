@@ -835,7 +835,7 @@ mod tests {
         setup(true);
         CF_AUTO_MODE.store(false, Ordering::SeqCst);
         {
-            let mut t = TIMING.write();
+            let mut t = PUBLIC_TIMING.write();
             t.attempt = Duration::from_millis(900);
         }
         let ips = ["127.0.0.21", "127.0.0.22"];
@@ -851,7 +851,7 @@ mod tests {
 
         // Медленный недавно работал: он получает фору и остаётся активным.
         reset();
-        *TIMING.write() = Timing { attempt: Duration::from_millis(900), ..fast_timing() };
+        *PUBLIC_TIMING.write() = Timing { attempt: Duration::from_millis(900), ..fast_timing() };
         mark_ok(GROUP_CF, &tg[0].key, false);
         let r = race(&tg, "/apiws", GROUP_CF, "t", "CF", true).await.unwrap();
         assert_eq!(r.1.key, tg[0].key);
