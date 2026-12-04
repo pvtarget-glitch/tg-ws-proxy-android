@@ -284,7 +284,7 @@ class ProxyService : Service() {
     private var lastPoolSize: Int = 4
     @Volatile private var lastBuiltinDpiMode: Int = 0
     private var lastCfEnabled: Boolean = true
-    private var lastCfMediaExperimental: Boolean = false
+    private var lastCfMediaExperimental: Boolean = true
     private var lastCfPriority: Boolean = true
     private var lastCfDomain: String = ""
     private var lastSecretKey: String = ""
@@ -380,7 +380,7 @@ class ProxyService : Service() {
                 val poolSize = intent.getIntExtra(EXTRA_POOL_SIZE, 4)
                 val cfEnabled = intent.getBooleanExtra(EXTRA_CFPROXY_ENABLED, true)
                 val cfPriority = intent.getBooleanExtra(EXTRA_CFPROXY_PRIORITY, true)
-                val cfMediaExperimental = intent.getBooleanExtra(EXTRA_CF_MEDIA_EXPERIMENTAL, false)
+                val cfMediaExperimental = intent.getBooleanExtra(EXTRA_CF_MEDIA_EXPERIMENTAL, true)
                 val cfDomain = intent.getStringExtra(EXTRA_CFPROXY_DOMAIN) ?: ""
                 val secretKey = intent.getStringExtra(EXTRA_SECRET_KEY) ?: ""
                 startProxy(bindIp, port, ips, poolSize, cfEnabled, cfPriority, cfDomain, secretKey, cfMediaExperimental)
@@ -424,7 +424,7 @@ class ProxyService : Service() {
     private fun startProxy(bindIp: String, port: Int, ips: String, poolSize: Int = 4,
                            cfEnabled: Boolean = true, cfPriority: Boolean = true,
                            cfDomain: String = "", secretKey: String = "",
-                           cfMediaExperimental: Boolean = false) {
+                           cfMediaExperimental: Boolean = true) {
         if (_isRunning.value || stopInProgress) return
         val session = LogManager.clearLogs(sessionHeader("pending", "pending"))
         LogManager.startListening()
@@ -491,30 +491,16 @@ class ProxyService : Service() {
                 lastCfEnabled = workerConfig.cfEnabled
                 lastCfMediaExperimental = workerConfig.mediaEnabled
                 lastCfDomain = workerConfig.domains
-                // Read the latest settings on every start/restart, rather
-                // than putting credentials into Android service intents.
-                val upstream = runBlocking {
-                    withTimeout(5000L) { SettingsStore(applicationContext).upstreamConfiguration.first() }
+                // Retired transport profiles must never be restored from old preferences.
+                if (!NativeProxy.setUpstreamSocks5("", 0) || !NativeProxy.setBuiltinDpiMode(0)) {
+                    throw IllegalStateException("Не удалось сбросить транспортные настройки")
                 }
-                if (!upstream.isValid() || !NativeProxy.setUpstreamSocks5(upstream.nativeAddress(), upstream.mode)) {
-                    throw IllegalStateException("Некорректная конфигурация SOCKS5")
-                }
-                val builtinMode = runBlocking {
-                    withTimeout(5000L) { SettingsStore(applicationContext).builtinDpiMode.first() }
-                }
-                if (!NativeProxy.setBuiltinDpiMode(builtinMode)) {
-                    throw IllegalStateException("Некорректный транспортный режим")
-                }
-                lastBuiltinDpiMode = builtinMode
-                val strategyLabel = when (builtinMode) {
-                    1 -> "multi_split"
-                    2 -> "split_oob"
-                    3 -> "cloudflare"
-                    else -> "auto"
-                }
+                NativeProxy.setDisableSecure(false)
+                lastBuiltinDpiMode = 0
+                val strategyLabel = "auto"
                 val workerStatus = if (workerConfig.domain.isNotBlank()) "configured" else "off"
                 LogManager.updateSessionHeader(session, sessionHeader(workerStatus, strategyLabel))
-                Log.i(TAG, "ARCH SOCKS5 event=config mode=${upstream.mode} builtin=${builtinMode}")
+                Log.i(TAG, "ARCH TRANSPORT event=config socks5=off builtin=off http_media=off")
                 Log.i(TAG, "ARCH MEDIA_CF event=config enabled=${workerConfig.mediaEnabled} personal_worker=${workerConfig.domain.isNotBlank()}")
                 val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 1)
                 if (result == 0) {

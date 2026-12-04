@@ -137,16 +137,17 @@ pub fn preferred_secure(group: &'static str) -> bool {
         if !crate::cfproxy::personal_worker_plain_allowed() {
             return true;
         }
-        // A successful chat handshake overrides the initial strategy
-        // until proxy/network reset, unless the payload cooldown is active.
-        if group == GROUP_WORKER {
-            if let Some(secure) = crate::cfproxy::personal_chat_secure() {
-                return secure;
-            }
-            let selected = ACTIVE_STRATEGY_ID.read();
-            if matches!(selected.as_str(), "cf_plain_80" | "auto:cf_plain_80") {
-                return false;
-            }
+        // A selected TLS profile takes precedence over an old cached
+        // plaintext handshake; preserve the Worker port-80 cooldown.
+        let selected = ACTIVE_STRATEGY_ID.read();
+        if matches!(selected.as_str(), "cf_tls" | "auto:cf_tls") {
+            return true;
+        }
+        if matches!(selected.as_str(), "cf_plain_80" | "auto:cf_plain_80") {
+            return false;
+        }
+        if let Some(secure) = crate::cfproxy::personal_chat_secure() {
+            return secure;
         }
         return true;
     }
@@ -1008,7 +1009,7 @@ mod tests {
         *PUBLIC_TIMING.write() = fast_timing();
         DISABLE_SECURE.store(disable_secure, Ordering::SeqCst);
         CF_AUTO_MODE.store(true, Ordering::SeqCst);
-        CF_DPI_SPLIT.store(true, Ordering::SeqCst);
+        CF_DPI_SPLIT.store(false, Ordering::SeqCst);
     }
 
     #[tokio::test]
@@ -1035,7 +1036,7 @@ mod tests {
         let (_, _, secure) = r.expect("должен уйти на TLS");
         assert!(secure);
         assert!(preferred_secure(GROUP_CF));
-        // ClientHello резался на два рекорда, а rustls-сервер его принял.
+        // Standard OpenSSL TLS was accepted by the independent TLS server.
         assert!(net.tls_handshakes.load(Ordering::SeqCst) >= 1);
 
         // Следующее соединение сразу идёт по TLS.
@@ -1145,7 +1146,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_request_is_split_but_host_arrives_intact() {
+    async fn standard_plain_request_host_arrives_intact() {
         let _g = SERIAL.lock().await;
         setup(true);
         let net = start_net(Mode::Hang, Mode::Ws).await;

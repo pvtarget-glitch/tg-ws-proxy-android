@@ -3,7 +3,7 @@
 //! Independent options: never mutate global network flags during probes.
 use crate::config::*;
 use crate::proxy::{resolve_configured_target, resolve_fallback_target, ws_domains};
-use crate::ws::{ws_connect_builtin_any, ws_connect_explicit, RawWebSocket, WsError};
+use crate::ws::{ws_connect_explicit, RawWebSocket, WsError};
 use crate::{linfo, lwarn};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -75,33 +75,20 @@ fn candidates() -> Vec<Candidate> {
     };
     vec![
         make_direct("direct_wss_443", "Direct WSS 443", true, false, None),
-        make_direct("direct_wss_split", "Direct WSS TLS split", true, true, None),
-        make_direct("direct_ws_80", "Direct WS 80", false, true, None),
-        make_direct("fronting_443", "SNI fronting 443", true, false, Some(FRONTING_SNI)),
-        make_direct("direct_dpi_multisplit", "Direct Multi-Split 443/80", true, true, None),
-        make_direct("direct_dpi_oob", "Direct Multi-Split + OOB 443/80", true, true, None),
         Candidate {
-            id: "cf_tls_split", name: "Cloudflare TLS 443",
+            id: "cf_tls", name: "Cloudflare TLS 443",
             host: cf.clone(), dial_ip: cf.clone(), secure: true,
-            dpi_split: true, sni: None, cf: true, path: cf_path.clone()
+            dpi_split: false, sni: None, cf: true, path: cf_path.clone()
         },
         Candidate {
             id: "cf_plain_80", name: "Cloudflare HTTP 80",
             host: cf.clone(), dial_ip: cf, secure: false,
-            dpi_split: true, sni: None, cf: true, path: cf_path.clone()
+            dpi_split: false, sni: None, cf: true, path: cf_path.clone()
         },
     ]
 }
 
 async fn dial_once(c: &Candidate, ip: &str) -> Result<RawWebSocket, WsError> {
-    let builtin = match c.id {
-        "direct_dpi_multisplit" => 2,
-        "direct_dpi_oob" => 3,
-        _ => 0,
-    };
-    if builtin != 0 {
-        return ws_connect_builtin_any(ip, &c.host, &c.path, DIAL_TIMEOUT, builtin).await;
-    }
     match tokio::time::timeout(
         DIAL_TIMEOUT,
         ws_connect_explicit(
@@ -157,6 +144,9 @@ async fn probe(c: Candidate) -> StrategyResult {
 }
 
 fn best_id(results: &[StrategyResult]) -> String {
+    if results.iter().any(|r| r.ok && r.id == "cf_tls") {
+        return "cf_tls".to_owned();
+    }
     results.iter().filter(|r| r.ok)
         .min_by_key(|r| r.latency_ms)
         .map(|r| r.id.to_string())
@@ -215,16 +205,11 @@ fn profile(id: &str) -> Option<Profile> {
     };
     let cf = |cf_secure| Profile {
         direct_mode: 0, cf_enabled: true, cf_secure,
-        cf_split: true, force_cf: true, direct_only: false
+        cf_split: false, force_cf: true, direct_only: false
     };
     match id {
         "direct_wss_443" => Some(direct(0)),
-        "direct_wss_split" => Some(direct(1)),
-        "direct_ws_80" => Some(direct(2)),
-        "fronting_443" => Some(direct(3)),
-        "direct_dpi_multisplit" => Some(direct(4)),
-        "direct_dpi_oob" => Some(direct(5)),
-        "cf_tls_split" => Some(cf(true)),
+        "cf_tls" | "cf_tls_split" => Some(cf(true)), // accept old saved ID
         "cf_plain_80" => Some(cf(false)),
         _ => None,
     }
@@ -233,6 +218,7 @@ fn profile(id: &str) -> Option<Profile> {
 /// Apply only a valid, user-selected profile. Never auto-apply a benchmark
 /// winner or a failed fallback. This only influences future connections.
 pub fn apply_strategy(id: &str) -> bool {
+    let id = if id == "cf_tls_split" { "cf_tls" } else { id };
     let Some(p) = profile(id) else { return false; };
     if p.cf_enabled && !personal_worker_configured() && cf_domain().is_none() {
         lwarn!("ARCH STRATEGY event=apply_rejected reason=cf_not_configured");
@@ -240,7 +226,8 @@ pub fn apply_strategy(id: &str) -> bool {
     }
     reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(p.direct_mode, Ordering::Relaxed);
-    CFPROXY_ENABLED.store(p.cf_enabled, Ordering::Relaxed);
+    // Do not disable the user's CF media preference on a direct chat profile.
+    if p.cf_enabled { CFPROXY_ENABLED.store(true, Ordering::Relaxed); }
     DISABLE_SECURE.store(!p.cf_secure, Ordering::Relaxed);
     CF_DPI_SPLIT.store(p.cf_split, Ordering::Relaxed);
     CF_AUTO_MODE.store(false, Ordering::Relaxed);
@@ -285,7 +272,13 @@ pub fn mobile_candidate(report: &str) -> Option<String> {
     let current = current.strip_prefix("auto:").unwrap_or("direct_wss_443");
     let personal = personal_worker_configured();
     let cf_enabled = personal || CFPROXY_ENABLED.load(Ordering::Relaxed);
-    json.get("results")?.as_array()?.iter().filter_map(|row| {
+    let rows = json.get("results")?.as_array()?;
+    if cf_enabled && rows.iter().any(|row|
+        row.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        && row.get("id").and_then(|v| v.as_str()) == Some("cf_tls")) {
+        return (current != "cf_tls").then(|| "cf_tls".to_owned());
+    }
+    rows.iter().filter_map(|row| {
         if row.get("ok")?.as_bool()? != true { return None; }
         let id = row.get("id")?.as_str()?;
         let p = profile(id)?;
@@ -296,6 +289,7 @@ pub fn mobile_candidate(report: &str) -> Option<String> {
 }
 
 pub fn apply_mobile_strategy(id: &str) -> bool {
+    let id = if id == "cf_tls_split" { "cf_tls" } else { id };
     let Some(p) = profile(id) else { return false; };
     if !MOBILE_NETWORK.load(Ordering::Relaxed) || !mobile_auto_available() {
         return false;
@@ -309,7 +303,7 @@ pub fn apply_mobile_strategy(id: &str) -> bool {
     ));
     DIRECT_STRATEGY_MODE.store(p.direct_mode, Ordering::Relaxed);
     DISABLE_SECURE.store(if p.force_cf { !p.cf_secure } else { baseline.0 }, Ordering::Relaxed);
-    CF_DPI_SPLIT.store(if p.force_cf { p.cf_split } else { baseline.1 }, Ordering::Relaxed);
+    CF_DPI_SPLIT.store(false, Ordering::Relaxed);
     FORCE_CF_REGULAR.store(p.force_cf, Ordering::Relaxed);
     // Keep configured fallbacks enabled; never enable CF against user settings.
     CF_AUTO_MODE.store(true, Ordering::Relaxed);
@@ -328,27 +322,25 @@ pub fn apply_mobile_strategy(id: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn benchmark_lists_exactly_eight_distinct_real_modes() {
+    fn benchmark_lists_three_standard_modes() {
         let modes = candidates();
-        assert_eq!(modes.len(), 8);
-        let ids: std::collections::HashSet<&str> =
-            modes.iter().map(|p| p.id).collect();
-        assert_eq!(ids.len(), 8);
-        assert!(modes.iter().any(|c| c.id == "direct_ws_80" && !c.secure));
-        assert!(modes.iter().any(|c| c.id == "direct_wss_split" && c.dpi_split));
-        assert!(modes.iter().any(|c| c.id == "cf_tls_split" && c.cf));
+        assert_eq!(modes.len(), 3);
+        assert!(modes.iter().all(|c| !c.dpi_split && c.sni.is_none()));
+        assert!(modes.iter().any(|c| c.id == "direct_wss_443" && c.secure));
+        assert!(modes.iter().any(|c| c.id == "cf_tls" && c.cf && c.secure));
+        assert!(modes.iter().any(|c| c.id == "cf_plain_80" && c.cf && !c.secure));
     }
 
     #[test]
-    fn lowest_successful_latency_wins_without_transport_bias() {
+    fn successful_cf_tls_precedes_plain_even_when_slower() {
         let row = |id, ok, latency_ms| StrategyResult {
             id, name: "test", ok, handshake: ok, latency_ms,
             status: "test", detail: String::new(),
         };
-        let results = vec![row("cf_tls_split", true, 140),
-            row("cf_plain_80", true, 75), row("direct_dpi_multisplit", true, 90),
-            row("direct_wss_443", false, 1)];
-        assert_eq!(best_id(&results), "cf_plain_80");
+        let results = vec![row("cf_tls", true, 140),
+            row("cf_plain_80", true, 75), row("direct_wss_443", true, 90)];
+        assert_eq!(best_id(&results), "cf_tls");
+        assert_eq!(best_id(&[row("cf_tls", false, 140), row("cf_plain_80", true, 75)]), "cf_plain_80");
     }
 
     #[test]
@@ -363,9 +355,12 @@ mod tests {
 
     #[test]
     fn profile_selection_is_explicit_and_unknown_ids_rejected() {
-        assert_eq!(profile("direct_ws_80").unwrap().direct_mode, 2);
-        assert!(profile("cf_tls_split").unwrap().force_cf);
-        assert!(!profile("direct_wss_split").unwrap().cf_enabled);
+        assert_eq!(profile("direct_wss_443").unwrap().direct_mode, 0);
+        assert!(profile("cf_tls").unwrap().force_cf);
+        assert!(!profile("cf_tls").unwrap().cf_split);
+        assert!(!profile("cf_plain_80").unwrap().cf_split);
+        assert_eq!(profile("cf_tls_split"), profile("cf_tls"));
+        assert!(profile("direct_wss_split").is_none());
         assert!(profile("nonsense").is_none());
     }
 }

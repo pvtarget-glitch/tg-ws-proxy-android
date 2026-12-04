@@ -15,9 +15,9 @@ pub const PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL: usize = 6;
 pub fn media_concurrency_limit(personal_worker: bool) -> usize {
     if personal_worker { PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL } else { MEDIA_CF_CONCURRENT_GLOBAL }
 }
-pub const MEDIA_CF_COOLDOWN_START_SECS: f64 = 10.0;
-pub const MEDIA_CF_COOLDOWN_MAX_SECS: f64 = 15.0;
-pub const PUBLIC_HTTP_COOLDOWN_SECS: f64 = 15.0;
+pub const MEDIA_CF_COOLDOWN_START_SECS: f64 = 2.0;
+pub const MEDIA_CF_COOLDOWN_MAX_SECS: f64 = 5.0;
+pub const MEDIA_CF_SETUP_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateReject {
@@ -27,8 +27,7 @@ pub enum GateReject {
 #[derive(Default)]
 struct Slot {
     routes: HashMap<String, RouteHealth>,
-    public_h2_cooldown_until: f64,
-}
+ }
 
 #[derive(Default)]
 struct RouteHealth {
@@ -86,27 +85,25 @@ impl MediaCfGate {
         MediaCfPermit {
             gate: self, dc,
             generation: self.generation.load(Ordering::SeqCst),
-            _lane: lane,
+            _lane: Some(lane),
             _public_lane: public_lane,
         }
     }
 
-    /// FIFO admission, shared across every DC and both CF transports.
-    /// No relay starts before a slot is held; cancellation releases waiters.
+    /// Bounded FIFO admission for connection establishment only.
     pub async fn acquire_queued<'a>(&'a self, dc: i32, personal_worker: bool, cancel: &CancellationToken) -> Option<MediaCfPermit<'a>> {
-        let public_lane = if personal_worker { None } else {
-            Some(tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return None,
-                result = self.public_lanes.acquire() => result.ok()?,
-            })
+        let acquire = async {
+            let public_lane = if personal_worker { None } else {
+                Some(self.public_lanes.acquire().await.ok()?)
+            };
+            let lane = self.lanes.acquire().await.ok()?;
+            Some(self.permit(dc, lane, public_lane))
         };
-        let lane = tokio::select! {
+        tokio::select! {
             biased;
-            _ = cancel.cancelled() => return None,
-            result = self.lanes.acquire() => result.ok()?,
-        };
-        Some(self.permit(dc, lane, public_lane))
+            _ = cancel.cancelled() => None,
+            result = tokio::time::timeout(MEDIA_CF_SETUP_QUEUE_TIMEOUT, acquire) => result.ok().flatten(),
+        }
     }
 
     pub fn available_permits(&self, personal_worker: bool) -> usize {
@@ -143,7 +140,7 @@ impl MediaCfGate {
         let mut slots = self.slots.lock();
         self.generation.fetch_add(1, Ordering::SeqCst);
         slots.clear();
-        // Keep the same semaphore: old active relays still occupy their lanes.
+        // Keep the same semaphore: setup attempts in flight still occupy their lanes.
         crate::balancer::BALANCER.write().reset_network_health();
     }
 }
@@ -152,27 +149,20 @@ pub struct MediaCfPermit<'a> {
     gate: &'a MediaCfGate,
     dc: i32,
     generation: u64,
-    _lane: SemaphorePermit<'a>,
+    _lane: Option<SemaphorePermit<'a>>,
     _public_lane: Option<SemaphorePermit<'a>>,
 }
 
 impl MediaCfPermit<'_> {
-    /// Public HTTP setup/relay health is independent of WS route penalties.
-    pub(crate) fn public_h2_available(&self, now: f64) -> bool {
-        let slots = self.gate.slots.lock();
-        self.generation == self.gate.generation.load(Ordering::SeqCst)
-            && slots.get(&self.dc).is_none_or(|s| now >= s.public_h2_cooldown_until)
-    }
-
-    pub(crate) fn public_h2_failed(&self, now: f64) {
-        let mut slots = self.gate.slots.lock();
-        if self.generation != self.gate.generation.load(Ordering::SeqCst) { return; }
-        let slot = slots.entry(self.dc).or_default();
-        slot.public_h2_cooldown_until = slot.public_h2_cooldown_until.max(now + PUBLIC_HTTP_COOLDOWN_SECS);
+    /// Release handshake capacity once a relay has started, while retaining
+    /// its generation-scoped health recorder.
+    pub(crate) fn release_setup_lanes(&mut self) {
+        self._lane.take();
+        self._public_lane.take();
     }
 
     /// A failed payload exchange penalizes only this domain and transport.
-    /// The permit still owns the DC concurrency slot until the relay ends.
+    /// Health recording remains available after setup capacity is released.
     pub fn record_route(&self, route: &str, now: f64, failed: bool) -> f64 {
         let mut slots = self.gate.slots.lock();
         if self.generation != self.gate.generation.load(Ordering::SeqCst) {
@@ -212,21 +202,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn public_h2_cooldown_is_dc_scoped_and_reset_safe() {
+    fn completed_setup_releases_capacity_but_keeps_health() {
         let gate = MediaCfGate::default();
-        let a = gate.acquire(2, 0.0).unwrap();
-        let b = gate.acquire(4, 0.0).unwrap();
-        assert!(a.public_h2_available(1.0));
-        a.public_h2_failed(1.0);
-        assert!(!a.public_h2_available(15.999));
-        assert!(a.public_h2_available(16.0));
-        assert!(b.public_h2_available(2.0));
-        assert!(gate.route_available(2, "cf:example.co.uk", 2.0));
-        gate.reset();
-        a.public_h2_failed(50.0);
-        drop(a);
-        let fresh = gate.acquire(2, 50.0).unwrap();
-        assert!(fresh.public_h2_available(50.0));
+        let mut a = gate.acquire(2, 0.0).unwrap();
+        assert_eq!(gate.available_permits(false), 5);
+        a.release_setup_lanes();
+        assert_eq!(gate.available_permits(false), 6);
+        assert_eq!(a.record_route("cf:a.example", 1.0, true), 2.0);
+        assert!(!gate.route_available(2, "cf:a.example", 2.0));
     }
 
     #[test]
@@ -242,10 +225,10 @@ mod tests {
 
     #[test]
     fn cooldown_is_exponential_and_bounded() {
-        assert_eq!(cooldown_seconds(1), 10.0);
-        assert_eq!(cooldown_seconds(2), 15.0);
-        assert_eq!(cooldown_seconds(3), 15.0);
-        assert_eq!(cooldown_seconds(10), 15.0);
+        assert_eq!(cooldown_seconds(1), 2.0);
+        assert_eq!(cooldown_seconds(2), 4.0);
+        assert_eq!(cooldown_seconds(3), 5.0);
+        assert_eq!(cooldown_seconds(10), 5.0);
     }
 
     #[test]
@@ -290,11 +273,11 @@ mod tests {
     fn failure_cools_off_new_attempts_and_reset_clears_gate() {
         let gate = MediaCfGate::default();
         let permit = gate.acquire(2, 10.0).unwrap();
-        assert_eq!(permit.record_route("cf:a.example", 11.0, true), 10.0);
+        assert_eq!(permit.record_route("cf:a.example", 11.0, true), 2.0);
         assert_eq!(permit.record_route("worker:own.account.workers.dev", 11.0, true), 0.0);
         assert!(gate.route_available(2, "worker:own.account.workers.dev", 11.0));
         drop(permit);
-        assert!(!gate.route_available(2, "cf:a.example", 15.0));
+        assert!(!gate.route_available(2, "cf:a.example", 12.0));
         assert!(gate.route_available(2, "cf:b.example", 15.0));
         assert!(gate.route_available(2, "worker:a.example", 15.0));
         assert!(gate.acquire(2, 15.0).is_ok());
@@ -312,6 +295,6 @@ mod tests {
         good.record_route("cf:a.example", 33.0, false);
         drop(good);
         let bad = gate.acquire(2, 34.0).unwrap();
-        assert_eq!(bad.record_route("cf:a.example", 35.0, true), 10.0);
+        assert_eq!(bad.record_route("cf:a.example", 35.0, true), 2.0);
     }
 }

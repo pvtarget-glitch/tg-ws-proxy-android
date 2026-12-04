@@ -67,6 +67,7 @@ class SettingsStore(private val context: Context) {
         val UPDATE_DIALOG_LAST_ACTION_AT = longPreferencesKey("fork_update_dialog_last_action_at")
         val DIRECT_DC_DEFAULTS_MIGRATED = booleanPreferencesKey("direct_dc_defaults_migrated")
         val DIRECT_DC_DEFAULTS_V2_MIGRATED = booleanPreferencesKey("direct_dc_defaults_v2_migrated")
+        val SIMPLE_TRANSPORT_MIGRATED = booleanPreferencesKey("simple_transport_v1280_migrated")
     }
 
     val isReady: Flow<Boolean> = context.dataStore.data.map { true }
@@ -91,7 +92,7 @@ class SettingsStore(private val context: Context) {
     val bindIp: Flow<String> = context.dataStore.data.map { it[Keys.BIND_IP] ?: "127.0.0.1" }
     val poolSize: Flow<Int> = context.dataStore.data.map { it[Keys.POOL_SIZE] ?: 4 }
     val cfproxyEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CFPROXY_ENABLED] ?: true }
-    val cfMediaExperimental: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_MEDIA_EXPERIMENTAL] ?: false }
+    val cfMediaExperimental: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_MEDIA_EXPERIMENTAL] ?: true }
     val customCfDomainEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false }
     val customCfDomain: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN] ?: "" }
     val builtinDpiMode: Flow<Int> = context.dataStore.data.map { (it[Keys.BUILTIN_DPI_MODE] ?: 0).coerceIn(0, 3) }
@@ -163,10 +164,10 @@ class SettingsStore(private val context: Context) {
         val enabled = prefs[Keys.CFPROXY_ENABLED] ?: true
         val custom = if (prefs[Keys.CUSTOM_CF_DOMAIN_ENABLED] == true)
             prefs[Keys.CUSTOM_CF_DOMAIN].orEmpty() else ""
-        val domains = if (enabled) listOf(custom, worker).filter { it.isNotBlank() }.joinToString(",") else ""
+        val legacyDomains = if (enabled) listOf(custom, worker).filter { it.isNotBlank() }.joinToString(",") else ""
         // Match the native parser for legacy custom-domain lists and wizard
         // domains. A Worker is opt-in even if the public media flag is off.
-        val configuredWorker = domains.split(Regex("[,;\\s]+")).firstOrNull { item ->
+        val configuredWorker = legacyDomains.split(Regex("[,;\\s]+")).firstOrNull { item ->
             val lower = item.trim().lowercase(java.util.Locale.ROOT)
             val host = lower.removePrefix("worker:").removePrefix("https://")
                 .removePrefix("http://").removePrefix("wss://").removePrefix("ws://")
@@ -176,7 +177,7 @@ class SettingsStore(private val context: Context) {
         }.orEmpty()
         val effectiveWorker = if (enabled) worker.ifBlank { configuredWorker } else ""
         WorkerConfiguration(effectiveWorker, enabled,
-            enabled && ((prefs[Keys.CF_MEDIA_EXPERIMENTAL] ?: false) || effectiveWorker.isNotBlank()), domains)
+            enabled && ((prefs[Keys.CF_MEDIA_EXPERIMENTAL] ?: true) || effectiveWorker.isNotBlank()), effectiveWorker)
     }.distinctUntilChanged()
 
     suspend fun savePersonalCfWorker(domain: String) {
@@ -211,6 +212,22 @@ class SettingsStore(private val context: Context) {
     val updateDialogLastActionVersion: Flow<String> = context.dataStore.data.map { it[Keys.UPDATE_DIALOG_LAST_ACTION_VERSION] ?: "" }
     val updateDialogLastAction: Flow<String> = context.dataStore.data.map { it[Keys.UPDATE_DIALOG_LAST_ACTION] ?: "" }
     val updateDialogLastActionAt: Flow<Long> = context.dataStore.data.map { it[Keys.UPDATE_DIALOG_LAST_ACTION_AT] ?: 0L }
+
+    suspend fun saveProxyPort(port: String) {
+        require((port.toIntOrNull() ?: 0) in 1..65535)
+        context.dataStore.edit { it[Keys.PORT] = port }
+    }
+
+    suspend fun saveCfEnabled(enabled: Boolean) {
+        context.dataStore.edit {
+            it[Keys.CFPROXY_ENABLED] = enabled
+            it[Keys.IS_DC_AUTO] = true
+        }
+    }
+
+    suspend fun saveCfMediaEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.CF_MEDIA_EXPERIMENTAL] = enabled }
+    }
 
     suspend fun saveSecretKey(key: String) {
         context.dataStore.edit { it[Keys.SECRET_KEY] = key }
@@ -277,6 +294,33 @@ class SettingsStore(private val context: Context) {
 
     suspend fun migrateLegacyDefaults() {
         context.dataStore.edit {
+            if (it[Keys.SIMPLE_TRANSPORT_MIGRATED] != true) {
+                it[Keys.IS_DC_AUTO] = true
+                it[Keys.IS_EXPERIMENTAL_MODE] = false
+                it[Keys.BIND_IP] = "127.0.0.1"
+                it[Keys.POOL_SIZE] = 4
+                // Preserve an explicitly configured legacy Worker, but stop
+                // carrying hidden public-domain overrides into the new UI.
+                if (it[Keys.PERSONAL_CF_WORKER].isNullOrBlank() && it[Keys.CUSTOM_CF_DOMAIN_ENABLED] == true) {
+                    val legacy = it[Keys.CUSTOM_CF_DOMAIN].orEmpty().split(Regex("[,;\\s]+")).firstOrNull { item ->
+                        val lower = item.trim().lowercase(java.util.Locale.ROOT)
+                        val host = lower.removePrefix("worker:").removePrefix("https://")
+                            .removePrefix("http://").removePrefix("wss://").removePrefix("ws://")
+                            .substringBefore('/').substringBefore('?').substringBefore('#')
+                            .substringBefore(':').trimEnd('.')
+                        lower.startsWith("worker:") || host.endsWith(".workers.dev")
+                    }
+                    if (!legacy.isNullOrBlank()) it[Keys.PERSONAL_CF_WORKER] = legacy
+                }
+                it.remove(Keys.CUSTOM_CF_DOMAIN_ENABLED)
+                it.remove(Keys.CUSTOM_CF_DOMAIN)
+                it.remove(Keys.BUILTIN_DPI_MODE)
+                it.remove(Keys.UPSTREAM_MODE)
+                it.remove(Keys.UPSTREAM_ENDPOINT)
+                it.remove(Keys.UPSTREAM_USER)
+                it.remove(Keys.UPSTREAM_PASSWORD)
+                it[Keys.SIMPLE_TRANSPORT_MIGRATED] = true
+            }
             if (it[Keys.DIRECT_DC_DEFAULTS_V2_MIGRATED] == true) return@edit
 
             val dc2 = it[Keys.DC2].orEmpty().trim()

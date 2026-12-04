@@ -62,7 +62,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
     val savedPort by settingsStore.port.collectAsStateWithLifecycle(initialValue = "1443")
     val savedBindIp by settingsStore.bindIp.collectAsStateWithLifecycle(initialValue = "127.0.0.1")
     val savedCfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
-    val savedCfMedia by settingsStore.cfMediaExperimental.collectAsStateWithLifecycle(initialValue = false)
+    val savedCfMedia by settingsStore.cfMediaExperimental.collectAsStateWithLifecycle(initialValue = true)
     val personalWorker by settingsStore.personalCfWorker.collectAsStateWithLifecycle(initialValue = "")
     var showWorkerWizard by rememberSaveable { mutableStateOf(false) }
     val savedPoolSize by settingsStore.poolSize.collectAsStateWithLifecycle(initialValue = 4)
@@ -417,8 +417,8 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(if (runningBenchmark) "Проверяем 8 стратегий…"
-                                 else "Автоподбор стратегии (8 маршрутов)")
+                            Text(if (runningBenchmark) "Проверяем 3 маршрута…"
+                                 else "Автоподбор стратегии (3 маршрута)")
                         }
 
                         if (isRunning && mobileStrategyStatus.isNotBlank()) {

@@ -1105,8 +1105,7 @@ pub async fn ws_connect_builtin_any(
     Err(last)
 }
 
-/// Подключение для CF-прокси / CF-worker: явный режим (443 TLS или 80) и,
-/// если включено CF_DPI_SPLIT, разбиение первого пакета.
+/// Standard CF proxy / Worker WebSocket on TLS 443 or HTTP 80; no split.
 pub async fn ws_connect_cf(
     dial_addr: &str,
     domain: &str,
@@ -1114,11 +1113,8 @@ pub async fn ws_connect_cf(
     timeout: Duration,
     secure: bool,
 ) -> Result<RawWebSocket, WsError> {
-    // Prefer ordinary TLS in automatic CF mode and for configured Workers.
-    // The explicit split profile still uses its own transport settings.
-    let standard_tls = secure && (is_personal_worker(domain) || CF_AUTO_MODE.load(Ordering::Relaxed));
-    let dpi = !standard_tls && CF_DPI_SPLIT.load(Ordering::Relaxed);
-    ws_connect_explicit(dial_addr, domain, path, timeout, None, secure, dpi).await
+    // Both CF transports use the ordinary, unmodified byte stream.
+    ws_connect_explicit(dial_addr, domain, path, timeout, None, secure, false).await
 }
 
 // Use IPv4 sockets only. On a network without IPv4/CLAT this deliberately

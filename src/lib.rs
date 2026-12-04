@@ -212,7 +212,7 @@ pub extern "C" fn StopProxy() -> c_int {
     IP_FAIL_UNTIL.write().clear();
     cfproxy::clear_cfproxy_429_cooldowns();
     media_cf::MEDIA_CF_GATE.reset();
-    CF_MEDIA.store(false, Ordering::Relaxed);
+    CF_MEDIA.store(true, Ordering::Relaxed);
     *UPSTREAM_SOCKS5.write() = None;
     BUILTIN_DPI_PREFERENCE.store(0, Ordering::Relaxed);
     strategy_benchmark::reset_mobile_auto();

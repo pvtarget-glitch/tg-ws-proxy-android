@@ -1819,8 +1819,8 @@ where
         linfo!("ARCH MEDIA_CF event=worker_preferred dc={} configured_workers={} public_media_flag={}",
             dc, worker_domains.len(), CF_MEDIA.load(Ordering::Relaxed));
     }
-    // Own a FIFO global permit for all media setup attempts and the whole
-    // CF/Worker relay. A saturated queue is not an upstream failure.
+    // Bound only concurrent media connection setup, not active transfers.
+    // A saturated setup queue is not an upstream failure.
     let mut media_cf_permit = if media_cf_requested {
         let queued_at = std::time::Instant::now();
         if MEDIA_CF_GATE.available_permits(worker_lane) == 0 {
@@ -1909,6 +1909,7 @@ where
             if (!personal || (crate::cfproxy::personal_worker_available(&worker_domain)
                     && (secure || crate::cfproxy::personal_worker_plain_allowed())))
                 && ws.send(relay_init).await.is_ok() {
+                if let Some(p) = media_cf_permit.as_mut() { p.release_setup_lanes(); }
                 let outcome = bridge_ws(
                     conn_read,
                     conn_write,
@@ -1957,41 +1958,7 @@ where
         media_cf_permit = Some(permit);
     }
 
-    // Public H2 remains opt-in when no personal Worker is configured.
-    // A failed Worker setup falls back directly to the existing public WS.
-    if use_cf && is_media && !personal_worker && CF_MEDIA.load(Ordering::Relaxed) {
-        if let Some(permit) = media_cf_permit.as_ref() {
-            if permit.public_h2_available(now_monotonic()) {
-                let setup = tokio::select! {
-                    _ = cancel_token.cancelled() => return false,
-                    result = crate::cf_h2::prepare_public(dc, ordered_cf_domains(dc, true)) => result,
-                };
-                match setup {
-                    Ok(prepared) => {
-                        let outcome = crate::cf_h2::bridge_public(
-                            conn_read, conn_write, clt_dec.clone_state(), clt_enc.clone_state(),
-                            proto, dc, prepared, cancel_token,
-                        ).await;
-                        if let Err(reason) = outcome {
-                            if crate::cf_h2::public_relay_failure(&reason) {
-                                permit.public_h2_failed(now_monotonic());
-                                linfo!("ARCH HTTP_MEDIA event=public_cooldown dc={} seconds={} reason={} fallback=next_session", dc, crate::media_cf::PUBLIC_HTTP_COOLDOWN_SECS, reason);
-                            }
-                        }
-                        // A POST may already have reached the upstream.
-                        // Let the client reconnect; do not replay payload over WS.
-                        return true;
-                    }
-                    Err(reason) => {
-                        // Local endpoint selection is not a network failure.
-                        linfo!("ARCH HTTP_MEDIA event=public_route_unavailable dc={} reason={} fallback=ws", dc, reason);
-                    }
-                }
-            } else {
-                ldebug!("ARCH HTTP_MEDIA event=public_cooldown_skip dc={} fallback=ws", dc);
-            }
-        }
-    }
+    // HTTP_MEDIA is deliberately inactive: the public relay uses WebSocket only.
 
     // Try a second fresh CF candidate only if sending the initialization
     // failed before the client relay started. Once bridge_ws consumes the
@@ -2005,6 +1972,7 @@ where
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
             linfo!(" DC{}{} подключен через CF {}", dc, m_tag, chosen_domain);
             if ws.send(relay_init).await.is_ok() {
+                if let Some(p) = media_cf_permit.as_mut() { p.release_setup_lanes(); }
                 let outcome = bridge_ws(
                     conn_read, conn_write, ws, label, dc, is_media,
                     splitter.or_else(|| MsgSplitter::new(relay_init, proto)),
@@ -2039,7 +2007,7 @@ where
 
     // If both permitted WS setups failed, do not replay payload or
     // force a direct TCP connection for configured Worker media.
-    if worker_first_media {
+    if worker_first_media || (media_cf_requested && MOBILE_NETWORK.load(Ordering::Relaxed)) {
         linfo!("ARCH MEDIA_CF event=ws_routes_unavailable dc={} action=retry_client_no_direct_tcp", dc);
         defer_failed_route_close(&cancel_token).await;
         return false;
@@ -2355,7 +2323,9 @@ async fn serve_core<R, W>(
 
     // A configured Worker uses the existing WebSocket bridge for both
     // session types. Never consume a media packet for an HTTP preflight.
-    if !is_test_dc && personal_worker_configured() {
+    if !is_test_dc && (personal_worker_configured()
+        || (is_media && MOBILE_NETWORK.load(Ordering::Relaxed)
+            && CFPROXY_ENABLED.load(Ordering::Relaxed) && CF_MEDIA.load(Ordering::Relaxed))) {
         let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
         do_fallback(
             pools, conn_read, conn_write, &relay_init, label, dc, is_test_dc,
@@ -2925,9 +2895,7 @@ pub async fn run_proxy(
         if DISABLE_SECURE.load(Ordering::Relaxed) { "порт 80" } else { "TLS 443" },
         if CF_AUTO_MODE.load(Ordering::Relaxed) { ", при отказе пробуется второй порт" } else { "" }
     );
-    if CF_DPI_SPLIT.load(Ordering::Relaxed) {
-        linfo!("  CF DPI split:  enabled");
-    }
+    linfo!("  CF transport:  standard WebSocket (OpenSSL TLS on 443), HTTP_MEDIA=off");
     if !FAKE_TLS_DOMAIN.read().is_empty() {
         linfo!("  Fake TLS:      {}", FAKE_TLS_DOMAIN.read().clone());
     }

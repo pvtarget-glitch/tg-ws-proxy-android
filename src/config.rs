@@ -164,12 +164,11 @@ pub static BUFFER_SIZE: AtomicI32 = AtomicI32::new(256 * 1024);
 pub static POOL_SIZE: AtomicI32 = AtomicI32::new(DEFAULT_POOL_SZ);
 pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(false);
 // proxy/config.py::ProxyConfig — мобильные эквиваленты
-pub static DISABLE_SECURE: AtomicBool = AtomicBool::new(true);
+pub static DISABLE_SECURE: AtomicBool = AtomicBool::new(false);
 pub static FORCE_TEST_DC: AtomicBool = AtomicBool::new(false);
 pub static PROXY_PROTOCOL: AtomicBool = AtomicBool::new(false);
 
-// CF-маршруты: автоматически пробовать второй режим (443 <-> 80), если основной
-// не отвечает, и резать первый пакет (ClientHello / HTTP Host) против DPI.
+// Standard CF WebSocket: TLS 443 first; port 80 is a fallback in auto mode.
 pub static CF_AUTO_MODE: AtomicBool = AtomicBool::new(true);
 
 // Explicit route choices for user-initiated strategy tests. Default mode 0
@@ -208,13 +207,11 @@ pub static FORCE_CF_REGULAR: AtomicBool = AtomicBool::new(false);
 pub static MANUAL_DIRECT_SELECTED: AtomicBool = AtomicBool::new(false);
 pub static ACTIVE_STRATEGY_ID: Lazy<RwLock<String>> =
     Lazy::new(|| RwLock::new("automatic".to_string()));
-pub static CF_DPI_SPLIT: AtomicBool = AtomicBool::new(true);
+// Legacy internal setting; never enabled for Cloudflare transports.
+pub static CF_DPI_SPLIT: AtomicBool = AtomicBool::new(false);
 
-// Медиа (файлы, фото, видео) через CF на Android не проходят: сервер закрывает
-// такие сессии на первых сотнях байт, а клиент Telegram в ответ открывает всё
-// новые соединения, и прямой путь получает отказы (302 / -429). Поэтому по
-// умолчанию медиа идут только прямым путём (пул / свежий WS), без CF.
-pub static CF_MEDIA: AtomicBool = AtomicBool::new(false);
+// Media uses ordinary CF WebSockets by default; the UI can opt out.
+pub static CF_MEDIA: AtomicBool = AtomicBool::new(true);
 
 /// Медиа-соединение не должно уходить в CF (и не должно из-за CF-фолбэка
 /// пропускать прямой путь по чёрному списку / cooldown).
@@ -796,7 +793,7 @@ mod auto_dc_tests {
     use std::collections::HashMap;
 
     #[test]
-    fn media_never_goes_through_cf_by_default() {
+    fn media_cf_respects_public_flag_and_personal_worker() {
         assert!(!media_cf_enabled_for(false, false));
         assert!(media_cf_enabled_for(false, true));
         assert!(media_cf_enabled_for(true, false));
