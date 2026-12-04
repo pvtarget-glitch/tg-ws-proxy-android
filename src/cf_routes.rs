@@ -133,6 +133,11 @@ fn default_secure() -> bool {
 }
 
 pub fn preferred_secure(group: &'static str) -> bool {
+    // Public media fallback follows the selected plain CF profile, not
+    // the Worker port policy or a previously successful public TLS route.
+    if group == GROUP_CF_MEDIA && DISABLE_SECURE.load(Ordering::Relaxed) {
+        return false;
+    }
     if is_worker_group(group) && personal_worker_configured() {
         if !crate::cfproxy::personal_worker_plain_allowed() {
             return true;
@@ -1010,6 +1015,20 @@ mod tests {
         DISABLE_SECURE.store(disable_secure, Ordering::SeqCst);
         CF_AUTO_MODE.store(true, Ordering::SeqCst);
         CF_DPI_SPLIT.store(false, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn public_media_plain_selection_overrides_cached_tls() {
+        let _g = SERIAL.lock().await;
+        setup(true);
+        HEALTH.lock().preferred.insert(GROUP_CF_MEDIA, true);
+        let net = start_net(Mode::Ws, Mode::Ws).await;
+        assert!(!preferred_secure(GROUP_CF_MEDIA));
+        let (_, _, secure) = race_media(&targets(1), "/apiws", GROUP_CF_MEDIA, "test").await
+            .expect("public media should use the selected plain port");
+        assert!(!secure);
+        assert_eq!(net.tls_handshakes.load(Ordering::SeqCst), 0);
+        reset();
     }
 
     #[tokio::test]
