@@ -19,7 +19,7 @@ on:
       version:
         description: 'Release tag (e.g. v1.2.4.0-cf)'
         required: false
-        default: 'v1.2.7.7'
+        default: 'v1.2.7.8'
   push:
     tags: ['v*']
     branches:
@@ -181,7 +181,7 @@ jobs:
           if ($env:GITHUB_REF -eq 'refs/heads/feat/builtin-dpi-bypass') { $tag = 'v1.2.6.0-rc4' }
           if ($env:GITHUB_REF -eq 'refs/heads/fix/worker-media-routing') { $tag = 'v1.2.6.0-rc5' }
           if ($env:GITHUB_REF -eq 'refs/heads/fix/ui-contrast-and-logs') { $tag = 'v1.2.6.0-rc6' }
-          if ($env:GITHUB_REF -eq 'refs/heads/main' -and ([string]$env:HEAD_COMMIT_MESSAGE).StartsWith('release-v1.2.7.7')) { $tag = 'v1.2.7.7' }
+          if ($env:GITHUB_REF -eq 'refs/heads/main' -and ([string]$env:HEAD_COMMIT_MESSAGE).StartsWith('release-v1.2.7.8')) { $tag = 'v1.2.7.8' }
           if ([string]::IsNullOrEmpty($tag)) { $tag = 'dev' }
           $ver = $tag.TrimStart('v')
           $map = @{ 'universal' = 'universal'; 'arm64' = 'v8a-minsdk24'; 'arm32' = 'v7a-minsdk21' }
@@ -223,7 +223,7 @@ jobs:
           github.ref == 'refs/heads/fix/worker-media-routing' ||
           github.ref == 'refs/heads/fix/ui-contrast-and-logs' ||
           (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-           startsWith(github.event.head_commit.message, 'release-v1.2.7.7')) }}
+           startsWith(github.event.head_commit.message, 'release-v1.2.7.8')) }}
     permissions:
       contents: write
     steps:
@@ -235,7 +235,7 @@ jobs:
 
       - name: Release notes for this version
         env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.7') && 'v1.2.7.7') || github.event.inputs.version }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.8') && 'v1.2.7.8') || github.event.inputs.version }}
         run: |
           f="src/.github/release-notes/${TAG}.md"
           if [ -f "$f" ]; then
@@ -254,9 +254,9 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.7') && 'v1.2.7.7') || github.event.inputs.version }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.8') && 'v1.2.7.8') || github.event.inputs.version }}
           target_commitish: ${{ github.sha }}
-          name: TG WS Proxy Android ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.7') && 'v1.2.7.7') || github.event.inputs.version }} (unofficial)
+          name: TG WS Proxy Android ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.8') && 'v1.2.7.8') || github.event.inputs.version }} (unofficial)
           body_path: release-notes.md
           files: dist/*
           draft: false

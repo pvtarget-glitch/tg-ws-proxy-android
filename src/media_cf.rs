@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
-pub const MEDIA_CF_CONCURRENT_GLOBAL: usize = 2;
+pub const MEDIA_CF_CONCURRENT_GLOBAL: usize = 6;
 pub const PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL: usize = 6;
 
 pub fn media_concurrency_limit(personal_worker: bool) -> usize {
@@ -250,28 +250,35 @@ mod tests {
     #[test]
     fn limits_simultaneous_media_attempts_globally() {
         let gate = MediaCfGate::default();
-        let a = gate.acquire(2, 10.0).unwrap();
-        let b = gate.acquire(4, 10.0).unwrap();
+        let mut active = Vec::new();
+        assert_eq!(media_concurrency_limit(false), 6);
+        for dc in [2, 4, 5, 1, 2, 4] {
+            active.push(gate.acquire(dc, 10.0).unwrap());
+        }
+        assert_eq!(gate.available_permits(false), 0);
         assert!(matches!(gate.acquire(5, 10.0), Err((GateReject::Saturated, 0))));
         gate.reset();
         assert!(matches!(gate.acquire(5, 11.0), Err((GateReject::Saturated, 0))));
-        drop(a);
-        let _third = gate.acquire(2, 11.0).unwrap();
-        drop(b);
+        active.pop();
+        let _replacement = gate.acquire(2, 11.0).unwrap();
+        assert_eq!(gate.available_permits(false), 0);
     }
 
     #[test]
-    fn personal_worker_has_six_shared_lanes_without_expanding_public_limit() {
+    fn public_and_personal_worker_share_six_total_lanes() {
         let gate = MediaCfGate::default();
         let mut active = Vec::new();
-        active.push(gate.try_acquire(2, false).unwrap());
-        active.push(gate.try_acquire(4, false).unwrap());
-        assert!(gate.try_acquire(1, false).is_err());
-        for dc in [1, 2, 4, 5] {
+        assert_eq!(media_concurrency_limit(true), 6);
+        for dc in [2, 4, 1] {
+            active.push(gate.try_acquire(dc, false).unwrap());
+        }
+        for dc in [2, 4, 5] {
             active.push(gate.try_acquire(dc, true).unwrap());
         }
         assert_eq!(gate.available_permits(true), 0);
+        assert_eq!(gate.available_permits(false), 0);
         assert!(gate.try_acquire(2, true).is_err());
+        assert!(gate.try_acquire(2, false).is_err());
         gate.reset();
         assert!(gate.try_acquire(2, true).is_err());
         active.pop();
