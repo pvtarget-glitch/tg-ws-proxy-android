@@ -491,7 +491,7 @@ pub async fn try_refresh_cfproxy_domains() -> bool {
         return true;
     }
 
-    let client = match reqwest::Client::builder()
+    let client = match crate::tls::http_client_builder()
         .timeout(Duration::from_secs(10))
         .build()
     {
@@ -625,7 +625,7 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
         "https://dns.quad9.net/dns-query",
         "https://dns.adguard-dns.com/dns-query",
     ];
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client_builder()
         .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
         .timeout(Duration::from_millis(1500))
         .build().ok()?;

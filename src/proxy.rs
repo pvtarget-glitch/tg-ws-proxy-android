@@ -1975,7 +1975,7 @@ where
                         if let Err(reason) = outcome {
                             if crate::cf_h2::public_relay_failure(&reason) {
                                 permit.public_h2_failed(now_monotonic());
-                                linfo!("ARCH HTTP_MEDIA event=public_cooldown dc={} seconds=30 reason={} fallback=next_session", dc, reason);
+                                linfo!("ARCH HTTP_MEDIA event=public_cooldown dc={} seconds={} reason={} fallback=next_session", dc, crate::media_cf::PUBLIC_HTTP_COOLDOWN_SECS, reason);
                             }
                         }
                         // A POST may already have reached the upstream.
@@ -1983,8 +1983,8 @@ where
                         return true;
                     }
                     Err(reason) => {
-                        permit.public_h2_failed(now_monotonic());
-                        linfo!("ARCH HTTP_MEDIA event=public_cooldown dc={} seconds=30 reason={} fallback=ws", dc, reason);
+                        // Local endpoint selection is not a network failure.
+                        linfo!("ARCH HTTP_MEDIA event=public_route_unavailable dc={} reason={} fallback=ws", dc, reason);
                     }
                 }
             } else {
@@ -2006,7 +2006,8 @@ where
             linfo!(" DC{}{} подключен через CF {}", dc, m_tag, chosen_domain);
             if ws.send(relay_init).await.is_ok() {
                 let outcome = bridge_ws(
-                    conn_read, conn_write, ws, label, dc, is_media, splitter,
+                    conn_read, conn_write, ws, label, dc, is_media,
+                    splitter.or_else(|| MsgSplitter::new(relay_init, proto)),
                     clt_dec.clone_state(), clt_enc.clone_state(),
                     tg_enc.clone_state(), tg_dec.clone_state(), cancel_token,
                 ).await;

@@ -3,7 +3,8 @@
 //! Public endpoints negotiate HTTP/1.1 or HTTP/2 on the selected port.
 //! Only retry connection establishment failures, never ambiguous POST timeouts.
 //! The Worker-to-Telegram fetch remains a separate upstream hop.
-//! Public CF and personal Worker endpoints use distinct preflight contracts.
+//! Public CF selects an endpoint without a network preflight; the unused
+//! legacy Worker HTTP path retains its own diagnostic HEAD contract.
 use crate::config::{DC_OVERRIDES, PROTO_TAG_ABRIDGED, PROTO_TAG_SECURE, STATS};
 use crate::crypto::TrackedStream;
 use crate::{ldebug, linfo};
@@ -19,12 +20,11 @@ use tokio_util::sync::CancellationToken;
 const MAX_PACKET: usize = 4 * 1024 * 1024;
 const MAX_PENDING: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-const PUBLIC_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PUBLIC_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const PUBLIC_CONNECT_RETRIES: usize = 2;
 static REQUEST_LANES: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(12)));
 static CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
-    reqwest::Client::builder()
+    crate::tls::http_client_builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
@@ -151,65 +151,58 @@ pub(crate) struct PreparedMedia {
     url: reqwest::Url,
 }
 
-/// Bound each permitted port's setup phase separately so a stalled first
-/// port cannot prevent trying the second. No client payload is read here.
+fn eligible_public_endpoint(domain: &str, dc: i32, secure: bool) -> Option<reqwest::Url> {
+    if crate::config::is_personal_worker(domain)
+        || crate::cfproxy::cfproxy_429_cooldown_remaining(domain) > Duration::ZERO {
+        return None;
+    }
+    public_endpoint(domain, dc, secure)
+}
+
+/// Select locally. The first actual network operation is the POST itself.
+/// HTTP 429 remains authoritative; no health claim is made by URL selection.
 pub(crate) async fn prepare_public(dc: i32, domains: Vec<String>) -> Result<PreparedMedia, String> {
     let client = CLIENT.as_ref().cloned().ok_or_else(|| "client_unavailable".to_string())?;
     let ports = public_ports(
         crate::config::DISABLE_SECURE.load(Ordering::Relaxed),
         crate::config::CF_AUTO_MODE.load(Ordering::Relaxed),
     );
-    let mut failure = "no_public_endpoint".to_string();
     for secure in ports {
-        let phase = tokio::time::timeout(PUBLIC_SETUP_TIMEOUT, async {
-            let mut last = "no_public_endpoint".to_string();
-            for domain in &domains {
-                if crate::config::is_personal_worker(domain)
-                    || crate::cfproxy::cfproxy_429_cooldown_remaining(domain) > Duration::ZERO { continue; }
-                let Some(url) = public_endpoint(domain, dc, secure) else { continue; };
-                match probe_url(&client, domain, &url, false).await {
-                    Ok(()) => return Ok(PreparedMedia { client: client.clone(), domain: domain.clone(), url }),
-                    Err(e) => {
-                        ldebug!("ARCH HTTP_MEDIA event=public_probe_failed dc={} port={} reason={}", dc,
-                            if secure { 443 } else { 80 }, e);
-                        last = e;
-                    }
-                }
-            }
-            Err(last)
-        }).await;
-        match phase {
-            Ok(Ok(prepared)) => return Ok(prepared),
-            Ok(Err(reason)) => failure = reason,
-            Err(_) => {
-                failure = "public_setup_timeout".to_string();
-                ldebug!("ARCH HTTP_MEDIA event=public_probe_failed dc={} port={} reason={}", dc,
-                    if secure { 443 } else { 80 }, failure);
+        for domain in &domains {
+            if let Some(url) = eligible_public_endpoint(domain, dc, secure) {
+                return Ok(PreparedMedia { client, domain: domain.clone(), url });
             }
         }
     }
-    Err(failure)
+    Err("no_public_endpoint".to_string())
 }
 
-/// Revalidate a different public endpoint on the already selected scheme.
-/// HTTP 429, endpoint validation, and the original POST deadline remain
-/// in force. Do not implicitly change the transport security of a POST.
-async fn next_public_retry(
-    client: &reqwest::Client, dc: i32, secure: bool,
-    tried: &mut std::collections::HashSet<String>, deadline: tokio::time::Instant,
+type MediaRoute = Arc<parking_lot::Mutex<(String, reqwest::Url)>>;
+
+/// Only retry a connection-establishment failure, without any HEAD probe.
+/// A TLS connection timeout may try an alternate explicitly permitted port.
+/// Other TLS errors (including certificate failures) do not downgrade.
+fn next_public_retry(
+    dc: i32, current_domain: &str, secure: bool, connect_timeout: bool,
+    tried: &mut std::collections::HashSet<(String, bool)>,
 ) -> Result<(String, reqwest::Url), String> {
-    tokio::time::timeout_at(deadline, async {
-        for domain in crate::cfproxy::ordered_cf_domains(dc, true) {
-            if crate::config::is_personal_worker(&domain)
-                || crate::cfproxy::cfproxy_429_cooldown_remaining(&domain) > Duration::ZERO
-                || !tried.insert(domain.clone()) { continue; }
-            let Some(url) = public_endpoint(&domain, dc, secure) else { continue; };
-            if probe_url(client, &domain, &url, false).await.is_ok() {
-                return Ok((domain, url));
-            }
+    let ports = public_ports(
+        crate::config::DISABLE_SECURE.load(Ordering::Relaxed),
+        crate::config::CF_AUTO_MODE.load(Ordering::Relaxed),
+    );
+    if connect_timeout && ports.contains(&!secure)
+        && tried.insert((current_domain.to_owned(), !secure)) {
+        if let Some(url) = eligible_public_endpoint(current_domain, dc, !secure) {
+            return Ok((current_domain.to_owned(), url));
         }
-        Err("http_connect_retry_unavailable".to_string())
-    }).await.map_err(|_| "http_timeout".to_string())?
+    }
+    for domain in crate::cfproxy::ordered_cf_domains(dc, true) {
+        if !tried.insert((domain.clone(), secure)) { continue; }
+        if let Some(url) = eligible_public_endpoint(&domain, dc, secure) {
+            return Ok((domain, url));
+        }
+    }
+    Err("http_connect_retry_unavailable".to_string())
 }
 
 pub(crate) async fn bridge_public<R, W>(
@@ -288,14 +281,15 @@ fn frame_reply(body: &[u8], proto: u32) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-async fn post(client: reqwest::Client, mut url: reqwest::Url, mut domain: String, dc: i32,
+async fn post(client: reqwest::Client, route: MediaRoute, dc: i32,
     body: Vec<u8>, request_timeout: Duration) -> Result<Vec<u8>, String> {
+    let initial = route.lock().clone();
+    let (mut domain, mut url) = initial.clone();
     let public = url.path() == "/api";
-    let secure = url.scheme() == "https";
     let max_retries = if public { PUBLIC_CONNECT_RETRIES } else { 1 };
-    let mut tried = std::collections::HashSet::from([domain.clone()]);
-    // One deadline includes connection-only retries, their HEAD probes,
-    // and reading the response. Never replay a possibly accepted POST.
+    let mut tried = std::collections::HashSet::from([(domain.clone(), url.scheme() == "https")]);
+    // One deadline includes connection-only retries and reading the response.
+    // Never replay a possibly accepted POST.
     let deadline = tokio::time::Instant::now() + request_timeout;
     let mut attempt = 0;
     let mut response = loop {
@@ -316,7 +310,7 @@ async fn post(client: reqwest::Client, mut url: reqwest::Url, mut domain: String
                 // a generic timeout/reset after writing is ambiguous.
                 if public {
                     let (next_domain, next_url) =
-                        next_public_retry(&client, dc, secure, &mut tried, deadline).await?;
+                        next_public_retry(dc, &domain, url.scheme() == "https", e.is_timeout(), &mut tried)?;
                     domain = next_domain;
                     url = next_url;
                 }
@@ -363,6 +357,14 @@ async fn post(client: reqwest::Client, mut url: reqwest::Url, mut domain: String
         return Err("response_length_mismatch".into());
     }
     if out.len() % 4 != 0 { return Err("response_alignment".into()); }
+    // Subsequent requests on the same session reuse a successful alternative.
+    // A concurrent request from an older route must not overwrite a newer choice.
+    if public && !out.is_empty() && !(out.len() == 4 && i32::from_le_bytes(out[..4].try_into().unwrap()) < 0) {
+        let mut selected = route.lock();
+        if *selected == initial {
+            *selected = (domain, url);
+        }
+    }
     Ok(out)
 }
 
@@ -423,6 +425,7 @@ where R: AsyncReadExt + Unpin + Send + 'static,
     linfo!("ARCH HTTP_MEDIA event=start dc={} route={} transport={} port={} version=negotiated max_pending={}", dc,
         route, url.scheme(), url.port_or_known_default().unwrap_or(0), MAX_PENDING);
     STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
+    let selected_route = Arc::new(parking_lot::Mutex::new((domain, url)));
     let per_session = Arc::new(Semaphore::new(MAX_PENDING));
     let (tx, mut rx) = mpsc::channel::<Reply>(MAX_PENDING);
     let upload = async move {
@@ -442,11 +445,10 @@ where R: AsyncReadExt + Unpin + Send + 'static,
             STATS.bytes_up.fetch_add(size as i64, Ordering::Relaxed);
             let tx = tx.clone();
             let client = client.clone();
-            let url = url.clone();
-            let domain = domain.clone();
+            let selected_route = selected_route.clone();
             requests.spawn(async move {
                 let started = std::time::Instant::now();
-                let result = post(client, url, domain, dc, body, request_timeout).await;
+                let result = post(client, selected_route, dc, body, request_timeout).await;
                 linfo!("ARCH HTTP_MEDIA event=response dc={} up={} down={} quick={} elapsed_ms={} status={}",
                     dc, size, result.as_ref().map(|b| b.len()).unwrap_or(0), quick,
                     started.elapsed().as_millis(), match result.as_ref() {
@@ -532,24 +534,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_preflight_accepts_http11() {
+    async fn public_post_sends_no_preliminary_head() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             let mut buf = [0u8; 1024];
-            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let end = loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(index) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            assert!(request.starts_with(b"POST /api HTTP/1.1"));
+            while request.len() < end + 24 {
                 let n = stream.read(&mut buf).await.unwrap();
                 assert!(n > 0);
                 request.extend_from_slice(&buf[..n]);
             }
-            assert!(request.starts_with(b"HEAD /api HTTP/1.1"));
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            assert_eq!(&request[end..end + 24], &[7u8; 24]);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 24\r\nConnection: close\r\n\r\n").await.unwrap();
+            stream.write_all(&[9u8; 24]).await.unwrap();
         });
-        let client = CLIENT.as_ref().unwrap();
+        let client = CLIENT.as_ref().unwrap().clone();
         let url = reqwest::Url::parse(&format!("http://{addr}/api")).unwrap();
-        assert!(probe_url(client, "example.invalid", &url, false).await.is_ok());
+        let route = Arc::new(parking_lot::Mutex::new(("example.invalid".to_string(), url)));
+        let reply = post(client, route, 2, vec![7; 24], Duration::from_secs(3)).await.unwrap();
+        assert_eq!(reply, vec![9; 24]);
         server.await.unwrap();
     }
 

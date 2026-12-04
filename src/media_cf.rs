@@ -15,8 +15,9 @@ pub const PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL: usize = 6;
 pub fn media_concurrency_limit(personal_worker: bool) -> usize {
     if personal_worker { PERSONAL_WORKER_MEDIA_CONCURRENT_GLOBAL } else { MEDIA_CF_CONCURRENT_GLOBAL }
 }
-pub const MEDIA_CF_COOLDOWN_START_SECS: f64 = 30.0;
-pub const MEDIA_CF_COOLDOWN_MAX_SECS: f64 = 120.0;
+pub const MEDIA_CF_COOLDOWN_START_SECS: f64 = 10.0;
+pub const MEDIA_CF_COOLDOWN_MAX_SECS: f64 = 15.0;
+pub const PUBLIC_HTTP_COOLDOWN_SECS: f64 = 15.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateReject {
@@ -167,7 +168,7 @@ impl MediaCfPermit<'_> {
         let mut slots = self.gate.slots.lock();
         if self.generation != self.gate.generation.load(Ordering::SeqCst) { return; }
         let slot = slots.entry(self.dc).or_default();
-        slot.public_h2_cooldown_until = slot.public_h2_cooldown_until.max(now + 30.0);
+        slot.public_h2_cooldown_until = slot.public_h2_cooldown_until.max(now + PUBLIC_HTTP_COOLDOWN_SECS);
     }
 
     /// A failed payload exchange penalizes only this domain and transport.
@@ -217,8 +218,8 @@ mod tests {
         let b = gate.acquire(4, 0.0).unwrap();
         assert!(a.public_h2_available(1.0));
         a.public_h2_failed(1.0);
-        assert!(!a.public_h2_available(30.999));
-        assert!(a.public_h2_available(31.0));
+        assert!(!a.public_h2_available(15.999));
+        assert!(a.public_h2_available(16.0));
         assert!(b.public_h2_available(2.0));
         assert!(gate.route_available(2, "cf:example.co.uk", 2.0));
         gate.reset();
@@ -241,10 +242,10 @@ mod tests {
 
     #[test]
     fn cooldown_is_exponential_and_bounded() {
-        assert_eq!(cooldown_seconds(1), 30.0);
-        assert_eq!(cooldown_seconds(2), 60.0);
-        assert_eq!(cooldown_seconds(3), 120.0);
-        assert_eq!(cooldown_seconds(10), 120.0);
+        assert_eq!(cooldown_seconds(1), 10.0);
+        assert_eq!(cooldown_seconds(2), 15.0);
+        assert_eq!(cooldown_seconds(3), 15.0);
+        assert_eq!(cooldown_seconds(10), 15.0);
     }
 
     #[test]
@@ -289,7 +290,7 @@ mod tests {
     fn failure_cools_off_new_attempts_and_reset_clears_gate() {
         let gate = MediaCfGate::default();
         let permit = gate.acquire(2, 10.0).unwrap();
-        assert_eq!(permit.record_route("cf:a.example", 11.0, true), 30.0);
+        assert_eq!(permit.record_route("cf:a.example", 11.0, true), 10.0);
         assert_eq!(permit.record_route("worker:own.account.workers.dev", 11.0, true), 0.0);
         assert!(gate.route_available(2, "worker:own.account.workers.dev", 11.0));
         drop(permit);
@@ -311,6 +312,6 @@ mod tests {
         good.record_route("cf:a.example", 33.0, false);
         drop(good);
         let bad = gate.acquire(2, 34.0).unwrap();
-        assert_eq!(bad.record_route("cf:a.example", 35.0, true), 30.0);
+        assert_eq!(bad.record_route("cf:a.example", 35.0, true), 10.0);
     }
 }

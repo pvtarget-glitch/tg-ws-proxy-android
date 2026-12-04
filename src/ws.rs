@@ -4,9 +4,6 @@ use crate::{ldebug};
 use base64::Engine;
 use byteorder::{BigEndian, ByteOrder};
 use rand::RngCore;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
-use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use std::collections::HashMap;
 use crate::connection_manager::{
     AdmissionError, DialPurpose, BACKGROUND_QUEUE_TIMEOUT, CLIENT_QUEUE_TIMEOUT,
@@ -30,14 +27,12 @@ fn error_class(err: &WsError) -> String {
         WsError::Busy => "direct_dial_busy".to_string(),
     }
 }
-use std::sync::Arc;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
-use tokio_rustls::TlsConnector;
+use tokio_native_tls::{TlsConnector, TlsStream};
 
 // ---------------------------------------------------------------------------
 // WS opcodes — proxy/raw_websocket.py
@@ -54,73 +49,29 @@ pub const MAX_MESSAGE_LEN: u64 = 16 * 1024 * 1024;
 const MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
-// TLS config: InsecureSkipVerify + session cache (как в Go)
+// TLS config: native TLS with certificate and hostname verification.
+// The TLS identity is the actual SNI endpoint, not the later HTTP Host.
 // ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct NoVerify;
-
-impl ServerCertVerifier for NoVerify {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-        ]
-    }
-}
 
 use once_cell::sync::Lazy;
 
-// Глобальный TLS-конфиг с session resumption cache (аналог tls.NewLRUClientSessionCache(100))
-static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
-    let mut cfg = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerify))
-        .with_no_client_auth();
-    cfg.resumption = rustls::client::Resumption::in_memory_sessions(100);
-    Arc::new(cfg)
-});
+static TLS_CONNECTOR: Lazy<Result<native_tls::TlsConnector, native_tls::Error>> =
+    Lazy::new(|| crate::tls::ws_connector_builder().build());
 
-// Отдельный контекст для fronting (check_hostname=False в оригинале).
-// На практике оба контекста NoVerify; разделение сохранено для паритета.
-static TLS_CONFIG_FRONTING: Lazy<Arc<ClientConfig>> = Lazy::new(|| TLS_CONFIG.clone());
+fn ws_tls_connector(dial_addr: &str, port: u16) -> Result<TlsConnector, WsError> {
+    // Self-signed loopback fixtures are never trusted in production.
+    #[cfg(test)]
+    if port != 443 && dial_addr.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+        let mut builder = crate::tls::ws_connector_builder();
+        builder.danger_accept_invalid_certs(true);
+        builder.danger_accept_invalid_hostnames(true);
+        return builder.build().map(TlsConnector::from)
+            .map_err(|e| WsError::Other(format!("test TLS connector: {e}")));
+    }
+    let _ = (dial_addr, port);
+    TLS_CONNECTOR.as_ref().map(|connector| TlsConnector::from(connector.clone()))
+        .map_err(|e| WsError::Other(format!("TLS connector: {e}")))
+}
 
 // ---------------------------------------------------------------------------
 // DpiStream: TCP-поток, который режет первый TLS-рекорд (ClientHello) на два
@@ -900,11 +851,6 @@ pub fn ws_handshake_timeout(total: Duration) -> Duration {
     }
 }
 
-fn server_name(domain: &str) -> ServerName<'static> {
-    ServerName::try_from(domain.to_string())
-        .unwrap_or_else(|_| ServerName::IpAddress("127.0.0.1".parse::<IpAddr>().unwrap().into()))
-}
-
 // Типизированный handshake: возвращает готовый RawWebSocket без type-erasure.
 async fn handshake_tls(
     read_half: tokio::io::ReadHalf<TlsStream<DpiStream>>,
@@ -1291,30 +1237,21 @@ async fn ws_connect_inner(
     }
 
     let sni_name = sni.unwrap_or(domain);
-    let use_fronting = sni.is_some();
-    let cfg = if use_fronting {
-        TLS_CONFIG_FRONTING.clone()
-    } else {
-        TLS_CONFIG.clone()
-    };
-    let connector = TlsConnector::from(cfg);
-    let sni_server = server_name(sni_name);
+    let connector = ws_tls_connector(dial_addr, port)?;
     let raw_conn = BuiltinDpiStream::with_mode(raw_conn, Some(sni_name), dpi);
 
     let handshake_timeout = ws_handshake_timeout(timeout);
     let started = std::time::Instant::now();
     let tls_conn =
-        match tokio::time::timeout(handshake_timeout, connector.connect(sni_server, raw_conn)).await {
+        match tokio::time::timeout(handshake_timeout, connector.connect(sni_name, raw_conn)).await {
             Ok(Ok(c)) => {
-                ldebug!("RC3 DIAL id={} stage=tls result=ok elapsed_ms={}", dial_id, started.elapsed().as_millis());
+                ldebug!("RC3 DIAL id={} stage=tls result=ok elapsed_ms={} backend=native_tls", dial_id, started.elapsed().as_millis());
                 c
             }
             Ok(Err(e)) => {
-                ldebug!("RC3 DIAL id={} stage=tls result=io_error elapsed_ms={} kind={:?} os={:?}", dial_id, started.elapsed().as_millis(), e.kind(), e.raw_os_error());
-                if e.kind() != std::io::ErrorKind::ConnectionReset {
-                    ldebug!(" ws tls fail {} via {}: {}", domain, dial_addr, e);
-                }
-                return Err(WsError::Io(e));
+                ldebug!("RC3 DIAL id={} stage=tls result=tls_error elapsed_ms={} backend=native_tls", dial_id, started.elapsed().as_millis());
+                ldebug!(" ws tls fail {} via {}: {}", domain, dial_addr, e);
+                return Err(WsError::Io(std::io::Error::other(e)));
             }
             Err(_) => {
                 ldebug!("RC3 DIAL id={} stage=tls result=timeout elapsed_ms={}", dial_id, started.elapsed().as_millis());

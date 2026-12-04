@@ -19,7 +19,7 @@ on:
       version:
         description: 'Release tag (e.g. v1.2.4.0-cf)'
         required: false
-        default: 'v1.2.7.8'
+        default: 'v1.2.7.9'
   push:
     tags: ['v*']
     branches:
@@ -56,6 +56,20 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # Resolve the new native TLS dependency graph once, then use exactly
+      # the same lockfile for host tests and both Android ABIs.
+      - name: Resolve native TLS dependencies
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          git diff -- Cargo.lock
+
+      - name: Upload resolved Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: resolved-cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+
       - name: Cargo test
         run: cargo test --lib --locked
 
@@ -79,47 +93,39 @@ jobs:
       - name: Kotlin tests
         run: java -cp gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain testUniversalDebugUnitTest --no-daemon
 
-  build:
-    name: Native libs + APK
-    runs-on: windows-latest
-    needs: [rust-test, kotlin-test]
+  native-build:
+    name: Native Android libraries (vendored OpenSSL)
+    runs-on: ubuntu-latest
+    needs: rust-test
     steps:
       - name: Checkout
         uses: actions/checkout@v5
-
-      - name: Setup Java
-        uses: actions/setup-java@v5
+      - name: Download resolved Cargo.lock
+        uses: actions/download-artifact@v4
         with:
-          distribution: temurin
-          java-version: ${{ env.JAVA_VERSION }}
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v5
-
+          name: resolved-cargo-lock
+          path: .
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
-
-      # На Windows sdkmanager — это .bat и из bash не вызывается,
-      # поэтому пакеты ставит сам setup-android.
-      - name: Setup Android SDK, platform, build-tools and NDK
+      - name: Setup Android NDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.0.12077973'
-
-      - name: Export NDK path
+          packages: 'platform-tools ndk;27.0.12077973'
+      - name: Export NDK and OpenSSL build environment
         shell: bash
         run: |
           set -euo pipefail
           NDK="${ANDROID_HOME}/ndk/${NDK_VERSION}"
-          test -d "$NDK" || { echo "NDK not found: $NDK"; ls "${ANDROID_HOME}/ndk" || true; exit 1; }
+          test -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
-
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+          echo "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y perl make
       - name: Install cargo-ndk
-        shell: bash
         run: cargo install cargo-ndk --locked
-
       - name: Build native libs (arm64-v8a, armeabi-v7a)
         shell: bash
         run: |
@@ -127,6 +133,36 @@ jobs:
           cargo ndk -t arm64-v8a --platform 24 -o app/src/main/jniLibs build --release --locked
           cargo ndk -t armeabi-v7a --platform 21 -o app/src/main/jniLibs build --release --locked
           ls -la app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+      - name: Upload native libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-native-libs
+          path: app/src/main/jniLibs/
+          if-no-files-found: error
+
+  build:
+    name: Package native libs + APK
+    runs-on: windows-latest
+    needs: [native-build, kotlin-test]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Download native libraries
+        uses: actions/download-artifact@v4
+        with:
+          name: android-native-libs
+          path: app/src/main/jniLibs
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+      - name: Setup Android SDK, platform and build-tools
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
       - name: Prepare signing key
         shell: pwsh
@@ -181,7 +217,7 @@ jobs:
           if ($env:GITHUB_REF -eq 'refs/heads/feat/builtin-dpi-bypass') { $tag = 'v1.2.6.0-rc4' }
           if ($env:GITHUB_REF -eq 'refs/heads/fix/worker-media-routing') { $tag = 'v1.2.6.0-rc5' }
           if ($env:GITHUB_REF -eq 'refs/heads/fix/ui-contrast-and-logs') { $tag = 'v1.2.6.0-rc6' }
-          if ($env:GITHUB_REF -eq 'refs/heads/main' -and ([string]$env:HEAD_COMMIT_MESSAGE).StartsWith('release-v1.2.7.8')) { $tag = 'v1.2.7.8' }
+          if ($env:GITHUB_REF -eq 'refs/heads/main' -and ([string]$env:HEAD_COMMIT_MESSAGE).StartsWith('release-v1.2.7.9')) { $tag = 'v1.2.7.9' }
           if ([string]::IsNullOrEmpty($tag)) { $tag = 'dev' }
           $ver = $tag.TrimStart('v')
           $map = @{ 'universal' = 'universal'; 'arm64' = 'v8a-minsdk24'; 'arm32' = 'v7a-minsdk21' }
@@ -223,7 +259,7 @@ jobs:
           github.ref == 'refs/heads/fix/worker-media-routing' ||
           github.ref == 'refs/heads/fix/ui-contrast-and-logs' ||
           (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-           startsWith(github.event.head_commit.message, 'release-v1.2.7.8')) }}
+           startsWith(github.event.head_commit.message, 'release-v1.2.7.9')) }}
     permissions:
       contents: write
     steps:
@@ -235,7 +271,7 @@ jobs:
 
       - name: Release notes for this version
         env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.8') && 'v1.2.7.8') || github.event.inputs.version }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.9') && 'v1.2.7.9') || github.event.inputs.version }}
         run: |
           f="src/.github/release-notes/${TAG}.md"
           if [ -f "$f" ]; then
@@ -254,9 +290,9 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.8') && 'v1.2.7.8') || github.event.inputs.version }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.9') && 'v1.2.7.9') || github.event.inputs.version }}
           target_commitish: ${{ github.sha }}
-          name: TG WS Proxy Android ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.8') && 'v1.2.7.8') || github.event.inputs.version }} (unofficial)
+          name: TG WS Proxy Android ${{ github.ref_type == 'tag' && github.ref_name || (github.ref == 'refs/heads/release/v1.2.5.1-log-export' && 'v1.2.5.1') || (github.ref == 'refs/heads/experiment/v1.2.5.2-diag' && 'v1.2.5.2-diag2') || (github.ref == 'refs/heads/experiment/v1.2.5.4-network-eval' && 'v1.2.5.4-neteval') || (github.ref == 'refs/heads/experiment/v1.2.5.5-strategy-benchmark' && 'v1.2.5.5-autostrategy') || (github.ref == 'refs/heads/fix/mobile-dpi-bypass' && 'v1.2.5.5-mobile-rc1') || (github.ref == 'refs/heads/fix/mobile-media-and-benchmark' && 'v1.2.5.5-mobile-rc2') || (github.ref == 'refs/heads/feat/media-pool-and-scoring' && 'v1.2.6.0-rc1') || (github.ref == 'refs/heads/feat/cf-worker-wizard' && 'v1.2.6.0-rc2') || (github.ref == 'refs/heads/feat/upstream-socks5' && 'v1.2.6.0-rc3') || (github.ref == 'refs/heads/feat/builtin-dpi-bypass' && 'v1.2.6.0-rc4') || (github.ref == 'refs/heads/fix/worker-media-routing' && 'v1.2.6.0-rc5') || (github.ref == 'refs/heads/fix/ui-contrast-and-logs' && 'v1.2.6.0-rc6') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release-v1.2.7.9') && 'v1.2.7.9') || github.event.inputs.version }} (unofficial)
           body_path: release-notes.md
           files: dist/*
           draft: false

@@ -1,3 +1,4 @@
+mod tls;
 pub mod cfproxy;
 pub mod cf_h2;
 pub mod config;
@@ -99,7 +100,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.7.8");
+    linfo!("Rust diagnostics build: 1.2.7.9");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
