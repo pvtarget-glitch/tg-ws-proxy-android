@@ -1,0 +1,49 @@
+name: Publish tested APKs v1.2.8.5-rc1
+on:
+  push:
+    branches: [publish/v1.2.8.5-rc1]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: cee077b4da3e3bdadddf95dad9c82825722aa9c5
+      TAG: v1.2.8.5-rc1
+    steps:
+      - name: Verify source and checksums
+        run: |
+          set -euo pipefail
+          test "$(gh run view 48951963561 --json headSha,conclusion --jq '.headSha + ":" + .conclusion')" = "$SOURCE_SHA:success"
+          gh run download 48951963561 -n tg-ws-proxy-android-apks -D dist
+          cd dist
+          tr -d '\r' < SHA256SUMS.txt > original.txt
+          sha256sum --strict -c original.txt
+          for abi in universal v7a-minsdk21 v8a-minsdk24; do
+            file="tg-ws-proxy-android-dev-$abi.apk"
+            grep -Fqx "$(sha256sum "$file")" original.txt
+            mv "$file" "tg-ws-proxy-android-1.2.8.5-rc1-$abi.apk"
+          done
+          sha256sum tg-ws-proxy-android-1.2.8.5-rc1-*.apk | tee SHA256SUMS.txt
+      - name: Publish prerelease and check assets
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'END'
+          Тестовая сборка для проверки длительных загрузок и смены сети.
+
+          - Входящие данные продлевают время ожидания при скачивании.
+          - При остановке прокси или отключении клиента TCP-сессия завершается даже при заблокированной записи.
+          - После смены сети запоздалые результаты TCP-подключений больше не меняют выбранный порт и задержку повторных попыток.
+
+          **Выбор APK** — v8a-minsdk24 для ARM64 с Android 7+, v7a-minsdk21 для 32-битных ARM с Android 5+, universal при сомнениях.
+
+          Опубликованы исходные APK из [сборки 48951963561](https://github.com/pvtarget-glitch/tg-ws-proxy-android/actions/runs/48951963561). В приложении отображается 1.2.8.4 (182). Пройдены 80 тестов Rust и проверки Kotlin. Работа в мобильной сети требует проверки на устройстве.
+          END
+          gh release create "$TAG" --target "$SOURCE_SHA" --prerelease --latest=false --title "TG WS Proxy Android $TAG" --notes-file notes.md dist/tg-ws-proxy-android-1.2.8.5-rc1-*.apk dist/SHA256SUMS.txt
+          gh release view "$TAG" --json isPrerelease,assets,url --jq '{prerelease:.isPrerelease,url:.url,files:[.assets[].url]}'
+          gh release download "$TAG" -D verify
+          cd verify
+          sha256sum -c ../dist/SHA256SUMS.txt
