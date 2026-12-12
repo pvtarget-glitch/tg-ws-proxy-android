@@ -1,7 +1,5 @@
 name: Android 12 APK upgrade
 on:
-  push:
-    branches: [checks/android12-update]
   workflow_dispatch:
     inputs:
       baseline:
@@ -14,6 +12,9 @@ on:
         required: true
   workflow_call:
     inputs:
+      use_artifact:
+        type: boolean
+        default: true
       baseline:
         type: string
         required: true
@@ -32,15 +33,16 @@ jobs:
       - name: Fetch released packages
         env:
           GH_TOKEN: ${{ github.token }}
+          FROM_BUILD: ${{ inputs.use_artifact || false }}
           BASELINE: ${{ inputs.baseline || 'v1.2.8.5-rc1' }}
           CANDIDATE: ${{ inputs.candidate || 'v1.2.8.5-rc2' }}
         run: |
           gh release download "$BASELINE" -D previous
-          if [[ "$GITHUB_WORKFLOW" == "Android 12 APK upgrade" ]]; then
+          if [[ "$FROM_BUILD" != true ]]; then
             gh release download "$CANDIDATE" -D candidate
           fi
       - uses: actions/download-artifact@v4
-        if: github.workflow != 'Android 12 APK upgrade'
+        if: inputs.use_artifact
         with:
           name: tg-ws-proxy-android-apks
           path: candidate
