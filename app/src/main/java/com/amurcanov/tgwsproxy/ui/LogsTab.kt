@@ -50,6 +50,7 @@ import java.util.Locale
 fun LogsTab(settingsStore: SettingsStore) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val mediaSummary by com.amurcanov.tgwsproxy.ProxyService.mediaSummary.collectAsStateWithLifecycle()
     val currentLogs by LogManager.logs.collectAsStateWithLifecycle()
     val journalStats by LogManager.journalStats.collectAsStateWithLifecycle()
     var pendingExport by remember { mutableStateOf<LogJournalSnapshot?>(null) }
@@ -190,6 +191,11 @@ fun LogsTab(settingsStore: SettingsStore) {
         }
 
         Column(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+            if (mediaSummary.isNotBlank()) {
+                Text(mediaSummary, style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(bottom = 6.dp))
+            }
             Text(
                 stringResource(
                     com.amurcanov.tgwsproxy.R.string.log_archive_stats,

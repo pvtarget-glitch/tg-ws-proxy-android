@@ -323,6 +323,8 @@ class ProxyService : Service() {
         private val _appliedPersonalWorker = MutableStateFlow("")
         val appliedPersonalWorker: StateFlow<String> = _appliedPersonalWorker
 
+        private val _mediaSummary = MutableStateFlow("")
+        val mediaSummary: StateFlow<String> = _mediaSummary
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning
         private val _isVerifiedRunning = MutableStateFlow(false)
@@ -552,6 +554,16 @@ class ProxyService : Service() {
                     try {
                         val rawStats = NativeProxy.getStats() ?: continue
                         observeMobileHealth(rawStats)
+                        val live = extractStat(rawStats, "media_live=")
+                        val waiting = extractStat(rawStats, "media_wait=")
+                        val speeds = listOf(5, 15, 60).map { seconds ->
+                            extractStat(rawStats, "media_bps$seconds=").toLongOrNull() ?: 0L
+                        }
+                        val rates = speeds.joinToString(" · ") { formatBytes(it.toDouble()) + "/с" }
+                        _mediaSummary.value = "Медиа WS · активны $live · ждут подключения $waiting\nСредняя скорость за 5 / 15 / 60 с\n$rates"
+                        if (live != "0" || waiting != "0" || speeds.any { it > 0 }) {
+                            Log.i(TAG, "ARCH MEDIA event=rates active=$live waiting=$waiting bps5=${speeds[0]} bps15=${speeds[1]} bps60=${speeds[2]}")
+                        }
                         val upRaw = extractStat(rawStats, "up=")
                         val downRaw = extractStat(rawStats, "down=")
                         val activeConns = extractStat(rawStats, "active=")
@@ -760,6 +772,7 @@ class ProxyService : Service() {
     private fun updateRunningState(isRunning: Boolean) {
         _isRunning.value = isRunning
         if (!isRunning) {
+            _mediaSummary.value = ""
             _appliedPersonalWorker.value = ""
             _isVerifiedRunning.value = false
             mobileStrategyJob?.cancel()

@@ -968,6 +968,29 @@ pub struct BridgeOutcome {
     pub close_reason: String,
 }
 
+impl BridgeOutcome {
+    fn inconclusive_media(&self) -> bool {
+        self.close_reason.starts_with("service:") ||
+            self.close_reason.starts_with("client:") ||
+            (self.down_bytes == 0 && !self.close_reason.starts_with("upstream:"))
+    }
+}
+
+#[test]
+fn unanswered_local_close_is_neither_success_nor_remote_failure() {
+    let mut result = BridgeOutcome {
+        elapsed: 7.342, up_bytes: 11676, down_bytes: 0, close_reason: "normal".into(),
+    };
+    assert!(result.inconclusive_media());
+    result.close_reason = "upstream: io:UnexpectedEof".into();
+    assert!(!result.inconclusive_media());
+    result.close_reason = "service: stop".into();
+    assert!(result.inconclusive_media());
+    result.down_bytes = 64000;
+    result.close_reason = "normal".into();
+    assert!(!result.inconclusive_media());
+}
+
 // Track the most recent successful upload awaiting upstream data.
 // A new successful upload renews the deadline; a downstream message
 // clears it and invalidates any concurrent send's stale generation.
@@ -1052,6 +1075,10 @@ where
     } else {
         STATS.ws_regular_sessions.fetch_add(1, Ordering::Relaxed);
     }
+    let _active = is_media.then(crate::media_metrics::Gauge::active);
+    let progress = Arc::new(parking_lot::Mutex::new(crate::media_metrics::Progress::default()));
+    let clock = std::time::Instant::now();
+    let elapsed_ms = move || clock.elapsed().as_millis() as u64;
     let ws = Arc::new(ws);
     let last_activity = Arc::new(Mutex::new(tokio::time::Instant::now()));
     // Sticky cancellation: unlike Notify, an event cannot be lost while
@@ -1092,6 +1119,9 @@ where
 
     // ping keepalive (мобильное улучшение поверх оригинала).
     let ws_ping = ws.clone();
+    let monitor = progress.clone();
+    let ping_failed = Arc::new(AtomicBool::new(false));
+    let ping_error = ping_failed.clone();
     let la_ping = last_activity.clone();
     let cancel_ping = cancel.clone();
     let cancel_token_ping = cancel_token.clone();
@@ -1108,10 +1138,16 @@ where
                 _ = cancel_token_ping.cancelled() => return,
                 _ = cancel_ping.cancelled() => return,
                 _ = interval.tick() => {
+                    if is_media {
+                        if let Some(ms) = monitor.lock().warning(elapsed_ms()) {
+                            linfo!("ARCH MEDIA event=reply_pending ws_id={} pending_ms={}", ws_ping.diagnostic_id(), ms);
+                        }
+                    }
                     let idle = la_ping.lock().await.elapsed();
                     if idle >= BRIDGE_PING_IDLE && last_ping.elapsed() >= BRIDGE_PING_IDLE {
                         last_ping = tokio::time::Instant::now();
                         if ws_ping.send_ping().await.is_err() {
+                            ping_error.store(true, Ordering::Relaxed);
                             cancel_ping.cancel();
                             return;
                         }
@@ -1134,6 +1170,9 @@ where
     let close_reason_up = Arc::new(Mutex::new(String::new()));
     let close_reason_up_c = close_reason_up.clone();
     let pending_up = pending_chat.clone();
+    let media_up = progress.clone();
+    let client_eof = Arc::new(AtomicBool::new(false));
+    let eof = client_eof.clone();
     let up_task = tokio::spawn(async move {
         let mut buf = vec![0u8; WS_BRIDGE_CHUNK_SIZE];
         loop {
@@ -1144,6 +1183,7 @@ where
             };
             let n = match read_res {
                 Ok(0) => {
+                    eof.store(true, Ordering::Relaxed);
                     // EOF: flush splitter tail
                     if let Some(sp) = splitter.as_mut() {
                         let tail = sp.flush();
@@ -1181,7 +1221,8 @@ where
             clt_dec.xor(chunk);
             tg_enc.xor(chunk);
 
-            let generation = if watch_chat { pending_up.lock().await.generation } else { 0 };
+            let generation = if watch_chat { pending_up.lock().await.generation } else { media_up.lock().generation() };
+            let send_start = elapsed_ms();
             let (send_err, sent) = if let Some(sp) = splitter.as_mut() {
                 // TCP read boundaries are not MTProto packet boundaries.
                 // Keep one complete MTProto packet per WS message.
@@ -1199,6 +1240,9 @@ where
             if send_err {
                 *close_reason_up_c.lock().await = "upstream: send_failed".to_string();
                 break;
+            }
+            if is_media && sent {
+                media_up.lock().sent(send_start, generation);
             }
             if watch_chat && sent {
                 pending_up.lock().await.sent(generation, std::time::Instant::now());
@@ -1220,6 +1264,7 @@ where
     let close_reason_down = Arc::new(Mutex::new(String::new()));
     let close_reason_down_c = close_reason_down.clone();
     let pending_down = pending_chat.clone();
+    let media_down = progress.clone();
     let down_task = tokio::spawn(async move {
         loop {
             let recv_res = tokio::select! {
@@ -1261,6 +1306,11 @@ where
             STATS.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
             down_bytes_c.fetch_add(n as i64, Ordering::Relaxed);
             if is_media {
+                if n > 0 {
+                    if let Some(ms) = media_down.lock().received(elapsed_ms()) {
+                        linfo!("ARCH MEDIA event=reply_resumed ws_id={} pending_ms={}", ws_down.diagnostic_id(), ms);
+                    }
+                }
                 STATS.ws_media_down_bytes.fetch_add(n as i64, Ordering::Relaxed);
             } else {
                 STATS.ws_regular_down_bytes.fetch_add(n as i64, Ordering::Relaxed);
@@ -1274,6 +1324,7 @@ where
                 *close_reason_down_c.lock().await = "client: write_failed".to_string();
                 break;
             }
+            if is_media { crate::media_metrics::delivered(n); }
         }
         cancel_down.cancel();
     });
@@ -1298,7 +1349,11 @@ where
     let close_reason = {
         let up_r = close_reason_up.lock().await.clone();
         let down_r = close_reason_down.lock().await.clone();
-        if stalled.load(Ordering::Relaxed) {
+        if cancel_token.is_cancelled() {
+            "service: stop".to_string()
+        } else if ping_failed.load(Ordering::Relaxed) {
+            "upstream: ping_failed".to_string()
+        } else if stalled.load(Ordering::Relaxed) {
             "upstream: chat_response_timeout_25s".to_string()
         } else if idle {
             "session: idle_timeout".to_string()
@@ -1310,6 +1365,18 @@ where
             "normal".to_string()
         }
     };
+    if is_media {
+        let origin = if close_reason.starts_with("service:") { "service" }
+            else if close_reason.starts_with("upstream:") { "upstream" }
+            else if close_reason.starts_with("client:") { "client_io" }
+            else if client_eof.load(Ordering::Relaxed) { "client_eof" }
+            else if idle { "idle" } else { "unknown" };
+        linfo!("ARCH MEDIA event=transfer_end ws_id={} dc={} origin={} {}",
+            ws.diagnostic_id(), dc, origin, progress.lock().summary(elapsed_ms()));
+        if origin == "upstream" && crate::media_metrics::failure_cluster() {
+            linfo!("ARCH MEDIA event=close_cluster window_ms=2000 min_sessions=3");
+        }
+    }
     let elapsed = now_monotonic() - start;
     let early_close = early_upstream_close(elapsed, down_bytes.load(Ordering::Relaxed), &close_reason);
     if early_close {
@@ -1774,6 +1841,14 @@ fn record_media_cf_outcome(
     outcome: &BridgeOutcome,
 ) {
     if let Some(p) = permit.as_mut() {
+        // A local shutdown or unanswered client disconnect gives no proof
+        // of route health. Neither reward nor penalize that destination.
+        if outcome.inconclusive_media() {
+            linfo!("ARCH MEDIA_CF event=session_end dc={} route={} duration_ms={} down_bytes={} close={} classification=inconclusive",
+                dc, route, (outcome.elapsed.max(0.0) * 1000.0) as u64,
+                outcome.down_bytes, outcome.close_reason);
+            return;
+        }
         let suspicious = suspicious_media_cf_end(
             outcome.elapsed, outcome.down_bytes, &outcome.close_reason
         );
@@ -1935,6 +2010,7 @@ where
                 )
                 .await;
                 if personal && !cancel_token.is_cancelled()
+                    && (!is_media || !outcome.inconclusive_media())
                     && outcome.up_bytes > 500 && outcome.down_bytes == 0 {
                     if crate::cfproxy::mark_personal_worker_unresponsive(port_generation, &worker_domain) {
                         linfo!("ARCH CF_WORKER event=payload_failure dc={} media={} up_bytes={} down_bytes={} cooldown_secs=60 classification=heuristic",

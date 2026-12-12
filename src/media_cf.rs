@@ -92,6 +92,7 @@ impl MediaCfGate {
 
     /// Bounded FIFO admission for connection establishment only.
     pub async fn acquire_queued<'a>(&'a self, dc: i32, personal_worker: bool, cancel: &CancellationToken) -> Option<MediaCfPermit<'a>> {
+        let _waiting = crate::media_metrics::Gauge::waiting();
         let acquire = async {
             let public_lane = if personal_worker { None } else {
                 Some(self.public_lanes.acquire().await.ok()?)

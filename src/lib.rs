@@ -1,3 +1,4 @@
+mod media_metrics;
 mod tls;
 pub mod cfproxy;
 pub mod cf_h2;
@@ -100,7 +101,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.8.4");
+    linfo!("Rust diagnostics build: 1.2.8.5-rc2");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -207,6 +208,7 @@ pub extern "C" fn StopProxy() -> c_int {
     });
 
     STATS.reset();
+    media_metrics::reset();
     WS_BLACKLIST.write().clear();
     DC_FAIL_UNTIL.write().clear();
     IP_FAIL_UNTIL.write().clear();
@@ -511,7 +513,7 @@ pub unsafe extern "C" fn SetSecret(c_secret: *const c_char) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn GetStats() -> *mut c_char {
-    let s = STATS.summary();
+    let s = format!("{} {}", STATS.summary(), media_metrics::snapshot());
     CString::new(s).unwrap_or_default().into_raw()
 }
 
