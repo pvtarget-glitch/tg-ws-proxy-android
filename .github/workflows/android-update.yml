@@ -1,0 +1,60 @@
+name: Android 12 APK upgrade
+on:
+  push:
+    branches: [checks/android12-update]
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Installed release tag
+        default: v1.2.8.5-rc1
+        required: true
+      candidate:
+        description: Release to install over baseline
+        default: v1.2.8.5-rc2
+        required: true
+  workflow_call:
+    inputs:
+      baseline:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Fetch released packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE: ${{ inputs.baseline || 'v1.2.8.5-rc1' }}
+          CANDIDATE: ${{ inputs.candidate || 'v1.2.8.5-rc2' }}
+        run: |
+          gh release download "$BASELINE" -D previous
+          if [[ "$GITHUB_WORKFLOW" == "Android 12 APK upgrade" ]]; then
+            gh release download "$CANDIDATE" -D candidate
+          fi
+      - uses: actions/download-artifact@v4
+        if: github.workflow != 'Android 12 APK upgrade'
+        with:
+          name: tg-ws-proxy-android-apks
+          path: candidate
+      - name: Verify APK inputs
+        run: |
+          for dir in previous candidate; do
+            (cd "$dir" && tr -d '\r' < SHA256SUMS.txt | sha256sum -c -)
+          done
+      - name: Allow the runner to use KVM
+        run: sudo chown "$(id -un)" /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 31
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: bash .github/scripts/apk-upgrade.sh
