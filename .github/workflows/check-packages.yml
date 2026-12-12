@@ -1,0 +1,31 @@
+name: Check RC installation packages
+on:
+  push:
+    branches: [checks/rc2-apks]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Inspect signed downloads
+        run: |
+          set -euo pipefail
+          export PATH="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1):$PATH"
+          for rc in rc1 rc2; do
+            gh release download v1.2.8.5-$rc -D "$rc"
+            (
+              cd "$rc"
+              tr -d '\r' < SHA256SUMS.txt | sha256sum -c -
+              for apk in *.apk; do
+                sha256sum "$apk"
+                aapt dump badging "$apk" | grep -E "^(package:|sdkVersion:|native-code:)"
+                apksigner verify --verbose --print-certs "$apk" | grep -E 'Verified using v[23] |certificate SHA-256'
+                zipalign -c 4 "$apk" && echo aligned || echo misaligned
+                unzip -lv "$apk" | grep 'lib/.*\.so$' | head -8
+              done
+            )
+          done
