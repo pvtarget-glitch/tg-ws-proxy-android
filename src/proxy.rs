@@ -1507,9 +1507,27 @@ fn tcp_real_port(port: u16) -> u16 {
 }
 
 pub fn reset_tcp_port_pref() {
+    let mut lanes = TCP_DIAL_LANES.lock();
+    for (_, lane) in lanes.drain() {
+        lane.close(); // wake queued requests from the old network
+    }
     TCP_PORT_PREF.lock().clear();
     TCP_FAIL_UNTIL.lock().clear();
-    TCP_DIAL_LANES.lock().clear();
+}
+
+// A dial started on Wi-Fi may finish after Android switches to cellular.
+// Serialize both the identity check and the cache update with reset.
+fn update_tcp_cache<T>(
+    dst: &str,
+    lane: &Arc<tokio::sync::Semaphore>,
+    update: impl FnOnce() -> T,
+) -> Option<T> {
+    let lanes = TCP_DIAL_LANES.lock();
+    if Arc::ptr_eq(lanes.get(dst)?, lane) {
+        Some(update())
+    } else {
+        None
+    }
 }
 
 pub async fn tcp_connect_any_port(dst: &str, preferred: u16, label: &str) -> Option<TcpStream> {
@@ -1528,7 +1546,7 @@ pub async fn tcp_connect_any_port(dst: &str, preferred: u16, label: &str) -> Opt
         TCP_DIAL_LANES.lock().entry(dst.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))).clone()
     };
-    let _admission = match tokio::time::timeout(TCP_ADMISSION_WAIT, lane.acquire_owned()).await {
+    let _admission = match tokio::time::timeout(TCP_ADMISSION_WAIT, lane.acquire()).await {
         Ok(Ok(permit)) => permit,
         _ => {
             ldebug!("ARCH TCP event=local_capacity dst={} queue_wait_ms={}",
@@ -1596,9 +1614,11 @@ pub async fn tcp_connect_any_port(dst: &str, preferred: u16, label: &str) -> Opt
                 match r {
                     Ok(stream) => {
                         let _ = stream.set_nodelay(true);
-                        TCP_FAIL_UNTIL.lock().remove(dst);
-                        let prev = TCP_PORT_PREF.lock().insert(dst.to_string(), port);
-                        if port != preferred && prev != Some(port) {
+                        let changed = update_tcp_cache(dst, &lane, || {
+                            TCP_FAIL_UNTIL.lock().remove(dst);
+                            TCP_PORT_PREF.lock().insert(dst.to_string(), port) != Some(port)
+                        });
+                        if port != preferred && changed == Some(true) {
                             linfo!("[{}] TCP fallback: {}:{} отвечает, порт {} — нет", label, dst, port, preferred);
                         }
                         set.abort_all();
@@ -1630,9 +1650,14 @@ pub async fn tcp_connect_any_port(dst: &str, preferred: u16, label: &str) -> Opt
             errors.push(format!("{}: timeout", p));
         }
     }
-    TCP_FAIL_UNTIL.lock().insert(
-        dst.to_string(), std::time::Instant::now() + TCP_FAILURE_BACKOFF
-    );
+    if update_tcp_cache(dst, &lane, || {
+        TCP_FAIL_UNTIL.lock().insert(
+            dst.to_string(), std::time::Instant::now() + TCP_FAILURE_BACKOFF
+        );
+    }).is_none() {
+        ldebug!("ARCH TCP event=stale_failure_ignored dst={}", dst);
+        return None;
+    }
     lwarn!("[{}] TCP fallback to {} failed: {} (backoff {}s)",
         label, dst, errors.join(", "), TCP_FAILURE_BACKOFF.as_secs());
     None
@@ -3030,6 +3055,29 @@ mod tcp_port_tests {
         m.clear();
         m.insert(443, p443);
         m.insert(80, p80);
+        reset_tcp_port_pref();
+    }
+
+    #[tokio::test]
+    async fn old_dial_cannot_overwrite_new_network_cache() {
+        let _guard = SERIAL.lock().await;
+        let dst = "127.0.0.1";
+        let old = Arc::new(tokio::sync::Semaphore::new(1));
+        TCP_DIAL_LANES.lock().insert(dst.into(), old.clone());
+        let _permit = old.acquire().await.unwrap();
+        reset_tcp_port_pref();
+        assert!(old.is_closed());
+        let new = Arc::new(tokio::sync::Semaphore::new(1));
+        TCP_DIAL_LANES.lock().insert(dst.into(), new.clone());
+        assert_eq!(update_tcp_cache(dst, &new, || {
+            TCP_PORT_PREF.lock().insert(dst.into(), 443);
+        }), Some(()));
+        assert_eq!(update_tcp_cache(dst, &old, || {
+            TCP_PORT_PREF.lock().insert(dst.into(), 80);
+            TCP_FAIL_UNTIL.lock().insert(dst.into(), std::time::Instant::now());
+        }), None);
+        assert_eq!(TCP_PORT_PREF.lock().get(dst).copied(), Some(443));
+        assert!(!TCP_FAIL_UNTIL.lock().contains_key(dst));
         reset_tcp_port_pref();
     }
 
