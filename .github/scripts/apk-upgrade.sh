@@ -30,6 +30,12 @@ for variant in v8a-minsdk24 universal clean; do
   else
     variant=v8a-minsdk24
   fi
-  check_install candidate/*-"$variant".apk || failed=1
+  check_install candidate/*-"$variant".apk || { failed=1; continue; }
+  adb shell am start -W -n "$pkg/.MainActivity"
+  sleep 3
+  if ! adb shell pidof "$pkg"; then
+    adb logcat -d -b crash | tail -50
+    failed=1
+  fi
 done
 exit "$failed"

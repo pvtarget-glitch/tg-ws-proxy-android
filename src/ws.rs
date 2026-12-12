@@ -430,6 +430,7 @@ pub struct RawWebSocket {
     reader: tokio::sync::Mutex<WsReader>,
     writer: tokio::sync::Mutex<WsWriter>,
     frag: tokio::sync::Mutex<Vec<u8>>,
+    measured_ping: parking_lot::Mutex<Option<([u8; 8], std::time::Instant)>>,
     pub closed: AtomicBool,
     pub secure: bool,
 }
@@ -478,6 +479,29 @@ impl RawWebSocket {
             }
         }
         Ok(())
+    }
+
+    // Only instrument the existing idle keepalive. Never send extra probes.
+    pub async fn send_measured_ping(&self) -> Result<(), WsError> {
+        if self.is_closed() { return Err(WsError::Canceled); }
+        let nonce = rand::random::<[u8; 8]>();
+        let previous = self.measured_ping.lock().replace((nonce, std::time::Instant::now()));
+        let frame = build_frame(OP_PING, &nonce, true);
+        let result = self.write_frame(&frame, WS_CONTROL_TIMEOUT).await;
+        crate::linfo!("ARCH WS event=keepalive_ping ws_id={} previous_unanswered={} sent={}",
+            self.id, previous.is_some(), result.is_ok());
+        result
+    }
+
+    fn observe_pong(&self, payload: &[u8]) {
+        let mut ping = self.measured_ping.lock();
+        if let Some((token, start)) = *ping {
+            if token.as_slice() == payload {
+                *ping = None;
+                crate::linfo!("ARCH WS event=keepalive_pong ws_id={} elapsed_ms={}",
+                    self.id, start.elapsed().as_millis());
+            }
+        }
     }
 
     pub async fn send_ping(&self) -> Result<(), WsError> {
@@ -568,7 +592,7 @@ impl RawWebSocket {
                     let _ = self.write_frame(&pong, WS_CONTROL_TIMEOUT).await;
                     continue;
                 }
-                OP_PONG => continue,
+                OP_PONG => { self.observe_pong(&payload); continue; },
                 OP_CONT | OP_TEXT | OP_BINARY => {
                     let mut frag = self.frag.lock().await;
                     if fin && frag.is_empty() {
@@ -650,7 +674,7 @@ impl RawWebSocket {
                     let _ = self.write_frame(&pong, WS_CONTROL_TIMEOUT).await;
                     continue;
                 }
-                OP_PONG => continue,
+                OP_PONG => { self.observe_pong(&payload); continue; },
                 OP_CONT | OP_TEXT | OP_BINARY => {
                     let mut frag = self.frag.lock().await;
                     if fin && frag.is_empty() {
@@ -905,6 +929,7 @@ async fn handshake_tls(
             reader: tokio::sync::Mutex::new(WsReader::Tls(bufreader)),
             writer: tokio::sync::Mutex::new(WsWriter::Tls(write_half)),
             frag: tokio::sync::Mutex::new(Vec::new()),
+            measured_ping: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             secure: true,
         });
@@ -950,6 +975,7 @@ async fn handshake_plain(
             reader: tokio::sync::Mutex::new(WsReader::Plain(bufreader)),
             writer: tokio::sync::Mutex::new(WsWriter::Plain(write_half)),
             frag: tokio::sync::Mutex::new(Vec::new()),
+            measured_ping: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             secure: false,
         });

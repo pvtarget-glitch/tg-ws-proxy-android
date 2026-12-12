@@ -1075,6 +1075,7 @@ where
     } else {
         STATS.ws_regular_sessions.fetch_add(1, Ordering::Relaxed);
     }
+    let measurement = is_media.then(|| crate::transfer_report::Session::new(ws.diagnostic_id(), dc));
     let _active = is_media.then(crate::media_metrics::Gauge::active);
     let progress = Arc::new(parking_lot::Mutex::new(crate::media_metrics::Progress::default()));
     let clock = std::time::Instant::now();
@@ -1146,7 +1147,7 @@ where
                     let idle = la_ping.lock().await.elapsed();
                     if idle >= BRIDGE_PING_IDLE && last_ping.elapsed() >= BRIDGE_PING_IDLE {
                         last_ping = tokio::time::Instant::now();
-                        if ws_ping.send_ping().await.is_err() {
+                        if ws_ping.send_measured_ping().await.is_err() {
                             ping_error.store(true, Ordering::Relaxed);
                             cancel_ping.cancel();
                             return;
@@ -1307,7 +1308,12 @@ where
             down_bytes_c.fetch_add(n as i64, Ordering::Relaxed);
             if is_media {
                 if n > 0 {
-                    if let Some(ms) = media_down.lock().received(elapsed_ms()) {
+                    let now = elapsed_ms();
+                    let mut state = media_down.lock();
+                    if let Some(gap) = state.pending_gap(now) {
+                        crate::transfer_report::reply(ws_down.diagnostic_id(), gap);
+                    }
+                    if let Some(ms) = state.received(now) {
                         linfo!("ARCH MEDIA event=reply_resumed ws_id={} pending_ms={}", ws_down.diagnostic_id(), ms);
                     }
                 }
@@ -1324,7 +1330,10 @@ where
                 *close_reason_down_c.lock().await = "client: write_failed".to_string();
                 break;
             }
-            if is_media { crate::media_metrics::delivered(n); }
+            if is_media {
+                crate::media_metrics::delivered(n);
+                crate::transfer_report::delivered(ws_down.diagnostic_id(), n);
+            }
         }
         cancel_down.cancel();
     });
@@ -1373,6 +1382,9 @@ where
             else if idle { "idle" } else { "unknown" };
         linfo!("ARCH MEDIA event=transfer_end ws_id={} dc={} origin={} {}",
             ws.diagnostic_id(), dc, origin, progress.lock().summary(elapsed_ms()));
+        if let Some(session) = measurement.as_ref() {
+            session.finish(origin == "upstream");
+        }
         if origin == "upstream" && crate::media_metrics::failure_cluster() {
             linfo!("ARCH MEDIA event=close_cluster window_ms=2000 min_sessions=3");
         }

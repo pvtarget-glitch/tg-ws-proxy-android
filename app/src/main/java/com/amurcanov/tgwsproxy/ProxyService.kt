@@ -268,6 +268,7 @@ class ProxyService : Service() {
             lastTransportFingerprint = null
         }
     }
+    private var lastReportAt = -15000L
     private var statsJob: Job? = null
     private var restartJob: Job? = null
     private var lastNotificationContent: String = ""
@@ -323,6 +324,8 @@ class ProxyService : Service() {
         private val _appliedPersonalWorker = MutableStateFlow("")
         val appliedPersonalWorker: StateFlow<String> = _appliedPersonalWorker
 
+        private val _transferReport = MutableStateFlow("")
+        val transferReport: StateFlow<String> = _transferReport
         private val _mediaSummary = MutableStateFlow("")
         val mediaSummary: StateFlow<String> = _mediaSummary
         private val _isRunning = MutableStateFlow(false)
@@ -554,6 +557,15 @@ class ProxyService : Service() {
                     try {
                         val rawStats = NativeProxy.getStats() ?: continue
                         observeMobileHealth(rawStats)
+                        val report = rawStats.substringAfter(" media_report=", "")
+                        if (report.isNotEmpty()) {
+                            _transferReport.value = report
+                            val time = android.os.SystemClock.elapsedRealtime()
+                            if (time - lastReportAt >= 15_000L && !report.contains("\"graph\":[]")) {
+                                Log.i(TAG, "ARCH MEDIA event=sample data=$report")
+                                lastReportAt = time
+                            }
+                        }
                         val live = extractStat(rawStats, "media_live=")
                         val waiting = extractStat(rawStats, "media_wait=")
                         val speeds = listOf(5, 15, 60).map { seconds ->
@@ -770,6 +782,10 @@ class ProxyService : Service() {
     }
 
     private fun updateRunningState(isRunning: Boolean) {
+        if (isRunning) {
+            _transferReport.value = ""
+            lastReportAt = -15000L
+        }
         _isRunning.value = isRunning
         if (!isRunning) {
             _mediaSummary.value = ""

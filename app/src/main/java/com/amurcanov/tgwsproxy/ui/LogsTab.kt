@@ -191,6 +191,7 @@ fun LogsTab(settingsStore: SettingsStore) {
         }
 
         Column(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+            TransferReportButton()
             if (mediaSummary.isNotBlank()) {
                 Text(mediaSummary, style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurface,

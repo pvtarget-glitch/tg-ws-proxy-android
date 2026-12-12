@@ -100,6 +100,9 @@ impl Progress {
         self.pending = None;
         std::mem::take(&mut self.warned).then_some(gap)
     }
+    pub fn pending_gap(&self, now: u64) -> Option<u64> {
+        self.pending.map(|t| now.saturating_sub(t))
+    }
     fn gap(&self, now: u64) -> u64 {
         self.pending.map_or(0, |t| now.saturating_sub(t))
     }

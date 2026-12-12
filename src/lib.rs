@@ -1,4 +1,5 @@
 mod media_metrics;
+mod transfer_report;
 mod tls;
 pub mod cfproxy;
 pub mod cf_h2;
@@ -101,7 +102,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.8.5-rc2");
+    linfo!("Rust diagnostics build: 1.2.8.5-rc3");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -209,6 +210,7 @@ pub extern "C" fn StopProxy() -> c_int {
 
     STATS.reset();
     media_metrics::reset();
+    transfer_report::reset(false);
     WS_BLACKLIST.write().clear();
     DC_FAIL_UNTIL.write().clear();
     IP_FAIL_UNTIL.write().clear();
@@ -256,6 +258,7 @@ pub extern "C" fn NetworkChanged() -> c_int {
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     let Some(state) = guard.as_ref() else { return -1; };
     reset_network_failures();
+    transfer_report::reset(true);
     linfo!("ARCH NETWORK event=native_change action=clear_failures_sync");
     refresh_idle_pools(state.pools.clone(), state.cancel_tasks.clone());
     0
@@ -513,7 +516,7 @@ pub unsafe extern "C" fn SetSecret(c_secret: *const c_char) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn GetStats() -> *mut c_char {
-    let s = format!("{} {}", STATS.summary(), media_metrics::snapshot());
+    let s = format!("{} {} media_report={}", STATS.summary(), media_metrics::snapshot(), transfer_report::snapshot());
     CString::new(s).unwrap_or_default().into_raw()
 }
 
