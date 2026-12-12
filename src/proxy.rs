@@ -1016,6 +1016,18 @@ mod chat_response_watch_tests {
     }
 }
 
+// A quiet client may still be receiving a large download. Recheck the
+// shared deadline on wake without interrupting an in-progress frame read.
+async fn wait_for_bridge_idle(activity: &Mutex<tokio::time::Instant>) {
+    loop {
+        let deadline = *activity.lock().await + BRIDGE_READ_TIMEOUT;
+        if deadline <= tokio::time::Instant::now() {
+            return;
+        }
+        tokio::time::sleep_until(deadline).await;
+    }
+}
+
 pub async fn bridge_ws<R, W>(
     conn_read: R,
     conn_write: W,
@@ -1041,7 +1053,7 @@ where
         STATS.ws_regular_sessions.fetch_add(1, Ordering::Relaxed);
     }
     let ws = Arc::new(ws);
-    let last_activity = Arc::new(Mutex::new(std::time::Instant::now()));
+    let last_activity = Arc::new(Mutex::new(tokio::time::Instant::now()));
     // Sticky cancellation: unlike Notify, an event cannot be lost while
     // the peer task is in a write or between reads.
     let cancel = CancellationToken::new();
@@ -1128,10 +1140,10 @@ where
             let read_res = tokio::select! {
                 _ = cancel_token_up.cancelled() => break,
                 _ = cancel_up.cancelled() => break,
-                r = tokio::time::timeout(BRIDGE_READ_TIMEOUT, conn_read.read(&mut buf)) => r,
+                r = conn_read.read(&mut buf) => r,
             };
             let n = match read_res {
-                Ok(Ok(0)) => {
+                Ok(0) => {
                     // EOF: flush splitter tail
                     if let Some(sp) = splitter.as_mut() {
                         let tail = sp.flush();
@@ -1150,14 +1162,10 @@ where
                     }
                     break;
                 }
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
+                Ok(n) => n,
+                Err(e) => {
                     *close_reason_up_c.lock().await =
                         format!("client: {}", e.kind());
-                    break;
-                }
-                Err(_) => {
-                    *close_reason_up_c.lock().await = "client: timeout".to_string();
                     break;
                 }
             };
@@ -1168,7 +1176,7 @@ where
             STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
             up_bytes_c.fetch_add(n as i64, Ordering::Relaxed);
             up_packets_c.fetch_add(1, Ordering::Relaxed);
-            *la_up.lock().await = std::time::Instant::now();
+            *la_up.lock().await = tokio::time::Instant::now();
 
             clt_dec.xor(chunk);
             tg_enc.xor(chunk);
@@ -1258,7 +1266,7 @@ where
                 STATS.ws_regular_down_bytes.fetch_add(n as i64, Ordering::Relaxed);
             }
             down_packets_c.fetch_add(1, Ordering::Relaxed);
-            *la_down.lock().await = std::time::Instant::now();
+            *la_down.lock().await = tokio::time::Instant::now();
 
             tg_dec.xor(&mut data);
             clt_enc.xor(&mut data);
@@ -1272,10 +1280,11 @@ where
 
     // A stalled write cannot keep the opposite half alive. Drop both
     // local halves before closing upstream so the client sees disconnect.
-    tokio::select! {
-        _ = cancel.cancelled() => {},
-        _ = cancel_token.cancelled() => {},
-    }
+    let idle = tokio::select! {
+        _ = cancel.cancelled() => false,
+        _ = cancel_token.cancelled() => false,
+        _ = wait_for_bridge_idle(&last_activity) => true,
+    };
     cancel.cancel();
     up_task.abort();
     down_task.abort();
@@ -1291,6 +1300,8 @@ where
         let down_r = close_reason_down.lock().await.clone();
         if stalled.load(Ordering::Relaxed) {
             "upstream: chat_response_timeout_25s".to_string()
+        } else if idle {
+            "session: idle_timeout".to_string()
         } else if !down_r.is_empty() {
             down_r
         } else if !up_r.is_empty() {
@@ -1380,10 +1391,10 @@ pub async fn bridge_tcp<CR, CW>(
     mut c_read: CR,
     mut c_write: CW,
     mut remote: TcpStream,
-    clt_dec: TrackedStream,
-    clt_enc: TrackedStream,
-    tg_enc: TrackedStream,
-    tg_dec: TrackedStream,
+    mut clt_dec: TrackedStream,
+    mut clt_enc: TrackedStream,
+    mut tg_enc: TrackedStream,
+    mut tg_dec: TrackedStream,
     cancel_token: CancellationToken,
 ) where
     CR: AsyncReadExt + Unpin + Send + 'static,
@@ -1391,69 +1402,40 @@ pub async fn bridge_tcp<CR, CW>(
 {
     let (mut r_read, mut r_write) = remote.split();
 
-    let clt_dec = Arc::new(Mutex::new(clt_dec));
-    let clt_enc = Arc::new(Mutex::new(clt_enc));
-    let tg_enc = Arc::new(Mutex::new(tg_enc));
-    let tg_dec = Arc::new(Mutex::new(tg_dec));
-
-    let cancel = Arc::new(tokio::sync::Notify::new());
-
-    let cancel_up = cancel.clone();
-    let cancel_token_up = cancel_token.clone();
-    let clt_dec_up = clt_dec.clone();
-    let tg_enc_up = tg_enc.clone();
-    let up = async move {
+    let activity = Mutex::new(tokio::time::Instant::now());
+    let up = async {
         let mut buf = vec![0u8; 131072];
-        loop {
-            let n = tokio::select! {
-                _ = cancel_token_up.cancelled() => break,
-                _ = cancel_up.notified() => break,
-                r = tokio::time::timeout(BRIDGE_READ_TIMEOUT, c_read.read(&mut buf)) => match r {
-                    Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => n,
-                    _ => break,
-                },
-            };
+        while let Ok(n) = c_read.read(&mut buf).await {
+            if n == 0 { break; }
             let chunk = &mut buf[..n];
+            clt_dec.xor(chunk);
+            tg_enc.xor(chunk);
+            if r_write.write_all(chunk).await.is_err() { break; }
+            *activity.lock().await = tokio::time::Instant::now();
             STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-            clt_dec_up.lock().await.xor(chunk);
-            tg_enc_up.lock().await.xor(chunk);
-            if r_write.write_all(chunk).await.is_err() {
-                break;
-            }
         }
-        cancel_up.notify_waiters();
     };
-
-    let cancel_down = cancel.clone();
-    let cancel_token_down = cancel_token.clone();
-    let tg_dec_down = tg_dec.clone();
-    let clt_enc_down = clt_enc.clone();
-    let down = async move {
+    let down = async {
         let mut buf = vec![0u8; 131072];
-        loop {
-            let n = tokio::select! {
-                _ = cancel_token_down.cancelled() => break,
-                _ = cancel_down.notified() => break,
-                r = tokio::time::timeout(BRIDGE_READ_TIMEOUT, r_read.read(&mut buf)) => match r {
-                    Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => n,
-                    _ => break,
-                },
-            };
+        while let Ok(n) = r_read.read(&mut buf).await {
+            if n == 0 { break; }
             let chunk = &mut buf[..n];
+            tg_dec.xor(chunk);
+            clt_enc.xor(chunk);
+            if c_write.write_all(chunk).await.is_err() { break; }
+            *activity.lock().await = tokio::time::Instant::now();
             STATS.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
-            tg_dec_down.lock().await.xor(chunk);
-            clt_enc_down.lock().await.xor(chunk);
-            if c_write.write_all(chunk).await.is_err() {
-                break;
-            }
         }
-        cancel_down.notify_waiters();
     };
 
-    tokio::join!(up, down);
-    let _ = (clt_dec, clt_enc, tg_enc, tg_dec);
+    // End the entire session on first EOF/error, even if the other
+    // direction is blocked in write_all. Neither half is ever reused.
+    tokio::select! {
+        _ = cancel_token.cancelled() => {},
+        _ = wait_for_bridge_idle(&activity) => {},
+        _ = up => {},
+        _ = down => {},
+    }
 }
 
 pub async fn bridge_tcp_stream(
@@ -2984,6 +2966,57 @@ mod tcp_port_tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p = l.local_addr().unwrap().port();
         (l, p)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn downstream_progress_extends_idle_deadline() {
+        let activity = Mutex::new(tokio::time::Instant::now());
+        let idle = wait_for_bridge_idle(&activity);
+        tokio::pin!(idle);
+        for _ in 0..3 {
+            tokio::select! {
+                _ = &mut idle => panic!("active download expired"),
+                _ = tokio::time::sleep(BRIDGE_READ_TIMEOUT * 3 / 4) => {},
+            }
+            *activity.lock().await = tokio::time::Instant::now();
+        }
+        let last = *activity.lock().await;
+        idle.await;
+        assert!(last.elapsed() >= BRIDGE_READ_TIMEOUT);
+        assert!(last.elapsed() < BRIDGE_READ_TIMEOUT + Duration::from_secs(1));
+    }
+
+    async fn check_blocked_download(cancel_service: bool) {
+        let (server, port) = listener().await;
+        let mut peer = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (remote, _) = server.accept().await.unwrap();
+        let (mut client, local) = tokio::io::duplex(1);
+        let (reader, writer) = tokio::io::split(local);
+        let cipher = || TrackedStream::new(&[0; 32], &[0; 16]);
+        let token = CancellationToken::new();
+        let task = tokio::spawn(bridge_tcp(
+            reader, writer, remote, cipher(), cipher(), cipher(), cipher(), token.clone(),
+        ));
+        peer.write_all(b"download").await.unwrap();
+        // One byte of capacity guarantees the rest cannot be delivered.
+        assert_eq!(client.read_u8().await.unwrap(), b'd');
+        if cancel_service {
+            token.cancel();
+        } else {
+            client.shutdown().await.unwrap();
+        }
+        task.await.unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn client_eof_interrupts_blocked_download() {
+        tokio::time::timeout(Duration::from_secs(3), check_blocked_download(false)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_stop_interrupts_blocked_download() {
+        tokio::time::timeout(Duration::from_secs(3), check_blocked_download(true)).await.unwrap();
     }
 
     async fn closed_port() -> u16 {

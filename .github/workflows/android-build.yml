@@ -24,6 +24,7 @@ on:
     tags: ['v*']
     branches:
       - 'main'
+      - 'fix/bridge-lifecycle'
       - 'release/v1.2.5.1-log-export'
       - 'experiment/v1.2.5.2-diag'
       - 'experiment/v1.2.5.3-diag'
