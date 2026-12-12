@@ -72,6 +72,8 @@ private fun Details(data: JSONObject) {
         Text("Ожидаем передачу медиа. Запусти загрузку большого файла в Telegram.")
         return
     }
+    Metric("Передавали за последнюю секунду", data.optInt("sending").toString())
+    Metric("Максимум за минуту", data.optInt("peak_sending").toString())
     Chart(data.getJSONArray("graph"))
     Heading("С первого байта медиа")
     Metric("Первые 5 с", if (rates.isNull(0)) "…" else mbps(rates.getLong(0)))

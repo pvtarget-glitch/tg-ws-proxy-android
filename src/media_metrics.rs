@@ -106,6 +106,18 @@ impl Progress {
     fn gap(&self, now: u64) -> u64 {
         self.pending.map_or(0, |t| now.saturating_sub(t))
     }
+    pub fn phase(&self) -> &'static str {
+        if self.pending.is_none() { "idle" }
+        else if self.last_down.is_none() { "first_response" }
+        else { "next_response" }
+    }
+    // A matched pong proves only WS connectivity. Partial data frames, on
+    // the other hand, must extend the deadline even before reassembly.
+    pub fn expired(&self, now: u64, payload_idle_ms: u64) -> Option<&'static str> {
+        let since_request = self.pending_gap(now)?;
+        let limit = if self.last_down.is_none() { 30_000 } else { 45_000 };
+        (since_request.min(payload_idle_ms) >= limit).then(|| self.phase())
+    }
     pub fn warning(&mut self, now: u64) -> Option<u64> {
         let gap = self.gap(now);
         if self.warned || gap < 5000 { return None; }
@@ -160,4 +172,22 @@ mod tests {
         assert_eq!(p.warning(30000), None);
         assert!(p.summary(30000).contains("down_idle_ms=14000"));
     }
+}
+
+#[test]
+fn response_deadlines_ignore_idle_and_protect_slow_frames() {
+    let mut p = Progress::default();
+    assert_eq!(p.expired(90000, u64::MAX), None);
+    p.sent(100000, 0);
+    assert_eq!(p.expired(129999, u64::MAX), None);
+    assert_eq!(p.expired(130000, 800), None);
+    assert_eq!(p.expired(130000, u64::MAX), Some("first_response"));
+    p.received(130001);
+    assert_eq!(p.expired(230000, 99000), None);
+    p.sent(230000, p.generation());
+    assert_eq!(p.expired(253646, 23646), None);
+    assert_eq!(p.expired(275000, 44999), None);
+    assert_eq!(p.expired(275000, 45000), Some("next_response"));
+    p.received(275001);
+    assert_eq!(p.phase(), "idle");
 }

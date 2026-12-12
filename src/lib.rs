@@ -102,7 +102,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.8.5-rc3");
+    linfo!("Rust diagnostics build: 1.2.8.5-rc4");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -258,6 +258,7 @@ pub extern "C" fn NetworkChanged() -> c_int {
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     let Some(state) = guard.as_ref() else { return -1; };
     reset_network_failures();
+    media_metrics::reset();
     transfer_report::reset(true);
     linfo!("ARCH NETWORK event=native_change action=clear_failures_sync");
     refresh_idle_pools(state.pools.clone(), state.cancel_tasks.clone());

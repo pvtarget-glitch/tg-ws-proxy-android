@@ -33,7 +33,7 @@ class ProxyService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var networkManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var networkRefreshJob: Job? = null
+    @Volatile private var networkRefreshJob: Job? = null
     @Volatile private var mobileStrategyJob: Job? = null
     @Volatile private var mobileProbeNetworkId: String? = null
     private var healthWindowAt = 0L
@@ -168,8 +168,13 @@ class ProxyService : Service() {
             Log.i(TAG, "ARCH NETWORK event=refresh_deferred reason=$reason active_probe=true same_cellular=true")
             return
         }
-        networkRefreshJob?.cancel()
-        networkRefreshJob = serviceScope.launch {
+        val previous = networkRefreshJob
+        val refresh = serviceScope.launch(start = CoroutineStart.LAZY) {
+            previous?.cancelAndJoin()
+            // onAvailable and onCapabilitiesChanged often arrive together.
+            // A short loss followed by another default network needs one reset.
+            delay(if (reason == "default_network_lost") 900L else 120L)
+            ensureActive()
             if (!_isRunning.value || stopInProgress) return@launch
             // A startup probe can begin after this refresh was scheduled.
             if (probeOnSameCellularNetwork()) {
@@ -194,10 +199,15 @@ class ProxyService : Service() {
                     _isRunning.value && !stopInProgress) {
                     launchMobileProbe("network_change")
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 Log.w("TgWsProxy", "ARCH NETWORK event=refresh_failed type=${e.javaClass.simpleName}")
             }
         }
+        networkRefreshJob = refresh
+        previous?.cancel()
+        refresh.start()
     }
 
     private fun registerNetworkDiagnostics() {
@@ -226,6 +236,7 @@ class ProxyService : Service() {
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 val id = network.toString()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && lastDefaultNetwork != id) return
                 val state = "network=$id " + describeNetwork(caps)
                 if (lastNetworkState != state) {
                     lastNetworkState = state

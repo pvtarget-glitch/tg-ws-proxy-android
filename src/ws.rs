@@ -430,6 +430,7 @@ pub struct RawWebSocket {
     reader: tokio::sync::Mutex<WsReader>,
     writer: tokio::sync::Mutex<WsWriter>,
     frag: tokio::sync::Mutex<Vec<u8>>,
+    payload_at: parking_lot::Mutex<Option<tokio::time::Instant>>,
     measured_ping: parking_lot::Mutex<Option<([u8; 8], std::time::Instant)>>,
     pub closed: AtomicBool,
     pub secure: bool,
@@ -493,6 +494,14 @@ impl RawWebSocket {
         result
     }
 
+    pub fn payload_idle_ms(&self) -> u64 {
+        self.payload_at.lock().map_or(u64::MAX, |t| t.elapsed().as_millis() as u64)
+    }
+
+    pub fn unanswered_ping_ms(&self) -> Option<u64> {
+        self.measured_ping.lock().map(|(_, t)| t.elapsed().as_millis() as u64)
+    }
+
     fn observe_pong(&self, payload: &[u8]) {
         let mut ping = self.measured_ping.lock();
         if let Some((token, start)) = *ping {
@@ -500,8 +509,11 @@ impl RawWebSocket {
                 *ping = None;
                 crate::linfo!("ARCH WS event=keepalive_pong ws_id={} elapsed_ms={}",
                     self.id, start.elapsed().as_millis());
+                return;
             }
         }
+        crate::linfo!("ARCH WS event=unmatched_pong ws_id={} length={} pending={}",
+            self.id, payload.len(), ping.is_some());
     }
 
     pub async fn send_ping(&self) -> Result<(), WsError> {
@@ -641,7 +653,7 @@ impl RawWebSocket {
             }
             let frame = {
                 let mut reader = self.reader.lock().await;
-                match tokio::time::timeout(dur, read_frame_match(&mut reader)).await {
+                match tokio::time::timeout(dur, read_frame_match(&mut reader, &self.payload_at)).await {
                     Ok(Ok(v)) => v,
                     Ok(Err(e)) => {
                         ldebug!("RC4 WS id={} event=frame_read_error class={}", self.id, error_class(&e));
@@ -698,7 +710,7 @@ impl RawWebSocket {
 
     async fn read_frame(&self) -> Result<(u8, Vec<u8>, bool), WsError> {
         let mut reader = self.reader.lock().await;
-        read_frame_match(&mut reader).await
+        read_frame_match(&mut reader, &self.payload_at).await
     }
 }
 
@@ -716,15 +728,15 @@ async fn shutdown_match(writer: &mut WsWriter) -> std::io::Result<()> {
     }
 }
 
-async fn read_frame_match(reader: &mut WsReader) -> Result<(u8, Vec<u8>, bool), WsError> {
+async fn read_frame_match(reader: &mut WsReader, progress: &parking_lot::Mutex<Option<tokio::time::Instant>>) -> Result<(u8, Vec<u8>, bool), WsError> {
     match reader {
-        WsReader::Tls(r) => read_frame_generic(r).await,
-        WsReader::Plain(r) => read_frame_generic(r).await,
+        WsReader::Tls(r) => read_frame_generic(r, progress).await,
+        WsReader::Plain(r) => read_frame_generic(r, progress).await,
     }
 }
 
 // Чтение одного фрейма (generic над TLS/plain reader).
-async fn read_frame_generic<R>(reader: &mut BufReader<R>) -> Result<(u8, Vec<u8>, bool), WsError>
+async fn read_frame_generic<R>(reader: &mut BufReader<R>, progress: &parking_lot::Mutex<Option<tokio::time::Instant>>) -> Result<(u8, Vec<u8>, bool), WsError>
 where
     R: AsyncReadExt + Unpin,
 {
@@ -755,8 +767,16 @@ where
         return Err(WsError::Other(format!("frame too large: {} bytes", length)));
     }
     let mut payload = vec![0u8; length as usize];
-    if length > 0 {
-        reader.read_exact(&mut payload).await?;
+    // Slow data frames can take many seconds. Control traffic never
+    // counts as a response to an application request.
+    let mut offset = 0;
+    while offset < payload.len() {
+        let n = reader.read(&mut payload[offset..]).await?;
+        if n == 0 { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
+        offset += n;
+        if matches!(opcode, OP_CONT | OP_TEXT | OP_BINARY) {
+            *progress.lock() = Some(tokio::time::Instant::now());
+        }
     }
     if has_mask {
         xor_mask_in_place(&mut payload, &mask_key);
@@ -929,6 +949,7 @@ async fn handshake_tls(
             reader: tokio::sync::Mutex::new(WsReader::Tls(bufreader)),
             writer: tokio::sync::Mutex::new(WsWriter::Tls(write_half)),
             frag: tokio::sync::Mutex::new(Vec::new()),
+            payload_at: parking_lot::Mutex::new(None),
             measured_ping: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             secure: true,
@@ -975,6 +996,7 @@ async fn handshake_plain(
             reader: tokio::sync::Mutex::new(WsReader::Plain(bufreader)),
             writer: tokio::sync::Mutex::new(WsWriter::Plain(write_half)),
             frag: tokio::sync::Mutex::new(Vec::new()),
+            payload_at: parking_lot::Mutex::new(None),
             measured_ping: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             secure: false,
@@ -1583,5 +1605,58 @@ mod explicit_route_mode_tests {
         assert!(!tls && split && sni.is_none());
         let (tls, split, sni) = direct_route_options(3, None);
         assert!(tls && !split && sni == Some(FRONTING_SNI));
+    }
+}
+
+#[cfg(test)]
+mod rc4_keepalive {
+    use super::*;
+
+    #[tokio::test]
+    async fn matched_pong_does_not_consume_data_or_clear_on_wrong_token() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let (r, w) = tokio::io::split(BuiltinDpiStream::new(client, None));
+            let ws = RawWebSocket {
+                id: 0, reader: tokio::sync::Mutex::new(WsReader::Plain(BufReader::new(r))),
+                writer: tokio::sync::Mutex::new(WsWriter::Plain(w)),
+                frag: tokio::sync::Mutex::new(Vec::new()),
+                payload_at: parking_lot::Mutex::new(None),
+                measured_ping: parking_lot::Mutex::new(None),
+                closed: AtomicBool::new(false), secure: false,
+            };
+            ws.send_measured_ping().await.unwrap();
+            let received = parking_lot::Mutex::new(None);
+            let (op, nonce, _) = read_frame_generic(&mut BufReader::new(&mut peer), &received).await.unwrap();
+            assert_eq!(op, OP_PING);
+            assert_eq!(nonce.len(), 8);
+            assert!(received.lock().is_none());
+            ws.observe_pong(b"");
+            assert!(ws.unanswered_ping_ms().is_some());
+            peer.write_all(&build_frame(OP_PONG, &nonce, false)).await.unwrap();
+            peer.write_all(&build_frame(OP_BINARY, b"data", false)).await.unwrap();
+            assert_eq!(ws.recv_with_timeout(Duration::from_secs(1)).await.unwrap(), b"data");
+            assert!(ws.unanswered_ping_ms().is_none());
+            assert!(ws.payload_idle_ms() < u64::MAX);
+        }).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_payload_updates_before_frame_completion() {
+        let (mut tx, rx) = tokio::io::duplex(16);
+        let mut reader = BufReader::new(rx);
+        let progress = parking_lot::Mutex::new(None);
+        tx.write_all(&[0x82, 4, 1, 2]).await.unwrap();
+        let frame = read_frame_generic(&mut reader, &progress);
+        tokio::pin!(frame);
+        tokio::select! {
+            _ = &mut frame => panic!("incomplete frame"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        assert!(progress.lock().is_some());
+        tx.write_all(&[3,4]).await.unwrap();
+        assert_eq!(frame.await.unwrap().1, vec![1,2,3,4]);
     }
 }

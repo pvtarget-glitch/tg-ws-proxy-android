@@ -970,7 +970,8 @@ pub struct BridgeOutcome {
 
 impl BridgeOutcome {
     fn inconclusive_media(&self) -> bool {
-        self.close_reason.starts_with("service:") ||
+        self.close_reason == "upstream: media_response_timeout" ||
+            self.close_reason.starts_with("service:") ||
             self.close_reason.starts_with("client:") ||
             (self.down_bytes == 0 && !self.close_reason.starts_with("upstream:"))
     }
@@ -984,6 +985,8 @@ fn unanswered_local_close_is_neither_success_nor_remote_failure() {
     assert!(result.inconclusive_media());
     result.close_reason = "upstream: io:UnexpectedEof".into();
     assert!(!result.inconclusive_media());
+    result.close_reason = "upstream: media_response_timeout".into();
+    assert!(result.inconclusive_media());
     result.close_reason = "service: stop".into();
     assert!(result.inconclusive_media());
     result.down_bytes = 64000;
@@ -1100,8 +1103,26 @@ where
     let watch_pending = pending_chat.clone();
     let watch_cancel = cancel.clone();
     let watch_stalled = stalled.clone();
+    let media_watch = progress.clone();
+    let watch_ws = ws.clone();
     let watchdog = tokio::spawn(async move {
-        if !watch_chat { return; }
+        if !watch_chat {
+            loop {
+                tokio::select! {
+                    _ = watch_cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                let state = media_watch.lock();
+                let now = elapsed_ms();
+                if let Some(phase) = state.expired(now, watch_ws.payload_idle_ms()) {
+                    linfo!("ARCH MEDIA event=response_timeout ws_id={} phase={} pending_ms={}",
+                        watch_ws.diagnostic_id(), phase, state.pending_gap(now).unwrap_or_default());
+                    watch_stalled.store(true, Ordering::Relaxed);
+                    watch_cancel.cancel();
+                    return;
+                }
+            }
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tokio::select! {
@@ -1140,9 +1161,15 @@ where
                 _ = cancel_ping.cancelled() => return,
                 _ = interval.tick() => {
                     if is_media {
-                        if let Some(ms) = monitor.lock().warning(elapsed_ms()) {
-                            linfo!("ARCH MEDIA event=reply_pending ws_id={} pending_ms={}", ws_ping.diagnostic_id(), ms);
+                        let mut state = monitor.lock();
+                        if let Some(ms) = state.warning(elapsed_ms()) {
+                            linfo!("ARCH MEDIA event=reply_pending ws_id={} pending_ms={} phase={}",
+                                ws_ping.diagnostic_id(), ms, state.phase());
                         }
+                        // Media has its own data-progress watchdog. Some peers
+                        // closed the connection immediately after idle pings.
+                        // Continue to answer inbound pings in the WS reader.
+                        continue;
                     }
                     let idle = la_ping.lock().await.elapsed();
                     if idle >= BRIDGE_PING_IDLE && last_ping.elapsed() >= BRIDGE_PING_IDLE {
@@ -1362,6 +1389,8 @@ where
             "service: stop".to_string()
         } else if ping_failed.load(Ordering::Relaxed) {
             "upstream: ping_failed".to_string()
+        } else if stalled.load(Ordering::Relaxed) && is_media {
+            "upstream: media_response_timeout".to_string()
         } else if stalled.load(Ordering::Relaxed) {
             "upstream: chat_response_timeout_25s".to_string()
         } else if idle {
@@ -1374,6 +1403,10 @@ where
             "normal".to_string()
         }
     };
+    if let Some(age) = ws.unanswered_ping_ms() {
+        linfo!("ARCH WS event=close_with_pending_ping ws_id={} media={} age_ms={} cause={}",
+            ws.diagnostic_id(), is_media, age, close_reason);
+    }
     if is_media {
         let origin = if close_reason.starts_with("service:") { "service" }
             else if close_reason.starts_with("upstream:") { "upstream" }
@@ -1876,9 +1909,37 @@ fn record_media_cf_outcome(
     }
 }
 
+// Telegram may close a local media socket while its upstream is still
+// being established. Keep a bounded prefix for the original reader and
+// abandon obsolete dials. Never consume a byte twice or retry sent data.
+async fn setup_while_connected<R, F>(
+    reader: &mut R, prefix: &mut Vec<u8>, cancel: &CancellationToken, setup: F,
+) -> std::io::Result<F::Output>
+where
+    R: AsyncReadExt + Unpin,
+    F: std::future::Future,
+{
+    const LIMIT: usize = 32768;
+    tokio::pin!(setup);
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let size = (LIMIT - prefix.len()).min(buf.len());
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(std::io::ErrorKind::Interrupted.into()),
+            result = reader.read(&mut buf[..size]), if size != 0 => {
+                let n = result?;
+                if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+                prefix.extend_from_slice(&buf[..n]);
+            }
+            result = &mut setup => return Ok(result),
+        }
+    }
+}
+
 pub async fn do_fallback<R, W>(
     pools: &ProxyPools,
-    conn_read: R,
+    mut conn_read: R,
     conn_write: W,
     relay_init: &[u8],
     label: String,
@@ -1897,6 +1958,23 @@ where
     R: AsyncReadExt + Unpin + Send + 'static,
     W: AsyncWriteExt + Unpin + Send + 'static,
 {
+    let mut prefix = Vec::<u8>::new();
+    macro_rules! setup {
+        ($future:expr) => {{
+            if is_media {
+                match setup_while_connected(&mut conn_read, &mut prefix, &cancel_token, $future).await {
+                    Ok(value) => value,
+                    Err(e) => {
+                        linfo!("ARCH MEDIA event=setup_cancelled dc={} reason={:?} buffered={}",
+                            dc, e.kind(), prefix.len());
+                        return false;
+                    }
+                }
+            } else {
+                $future.await
+            }
+        }};
+    }
     let m_tag = if is_media { " media" } else { "" };
     let fallback_dst = resolve_fallback_target(dc, is_media, is_test);
     let mut worker_domains = CF_WORKER_DOMAINS.read().clone();
@@ -1923,7 +2001,7 @@ where
             linfo!("ARCH MEDIA_CF event=queued dc={} max_global={}", dc,
                 crate::media_cf::media_concurrency_limit(worker_lane));
         }
-        let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, worker_lane, &cancel_token).await else {
+        let Some(permit) = setup!(MEDIA_CF_GATE.acquire_queued(dc, worker_lane, &cancel_token)) else {
             return false;
         };
         STATS.cf_media_started.fetch_add(1, Ordering::Relaxed);
@@ -1982,7 +2060,7 @@ where
                 .map(|d| crate::cf_routes::Target { key: d.clone(), host: d })
                 .collect();
             let what = format!("DC{}{} CF worker", dc, m_tag);
-            crate::cf_routes::connect(
+            setup!(crate::cf_routes::connect(
                 &format!("worker:{}:{}", is_media, path),
                 &targets,
                 &path,
@@ -1990,8 +2068,7 @@ where
                 &label,
                 &what,
                 false,
-            )
-            .await
+            ))
             .map(|(ws, target, _)| (ws, target.key))
         } else {
             lwarn!("ARCH CF_WORKER event=unsupported_dc dc={} media={}", dc, is_media);
@@ -2007,7 +2084,7 @@ where
                 && ws.send(relay_init).await.is_ok() {
                 if let Some(p) = media_cf_permit.as_mut() { p.release_setup_lanes(); }
                 let outcome = bridge_ws(
-                    conn_read,
+                    std::io::Cursor::new(prefix).chain(conn_read),
                     conn_write,
                     ws,
                     label,
@@ -2049,7 +2126,7 @@ where
     if worker_lane && use_cf {
         drop(media_cf_permit.take());
         linfo!("ARCH MEDIA_CF event=worker_setup_failed dc={} fallback=public_ws", dc);
-        let Some(permit) = MEDIA_CF_GATE.acquire_queued(dc, false, &cancel_token).await else {
+        let Some(permit) = setup!(MEDIA_CF_GATE.acquire_queued(dc, false, &cancel_token)) else {
             return false;
         };
         media_cf_permit = Some(permit);
@@ -2064,14 +2141,14 @@ where
         let attempts = if is_media { 2 } else { 1 };
         for _ in 0..attempts {
             linfo!("[{}] DC{}{} -> trying CF proxy", label, dc, m_tag);
-            let Some((ws, chosen_domain)) = cfproxy_acquire_ws(dc, is_media, ws_path, &label).await else { break; };
+            let Some((ws, chosen_domain)) = setup!(cfproxy_acquire_ws(dc, is_media, ws_path, &label)) else { break; };
             let route = format!("cf:{}", chosen_domain);
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
             linfo!(" DC{}{} подключен через CF {}", dc, m_tag, chosen_domain);
             if ws.send(relay_init).await.is_ok() {
                 if let Some(p) = media_cf_permit.as_mut() { p.release_setup_lanes(); }
                 let outcome = bridge_ws(
-                    conn_read, conn_write, ws, label, dc, is_media,
+                    std::io::Cursor::new(prefix).chain(conn_read), conn_write, ws, label, dc, is_media,
                     splitter.or_else(|| MsgSplitter::new(relay_init, proto)),
                     clt_dec.clone_state(), clt_enc.clone_state(),
                     tg_enc.clone_state(), tg_dec.clone_state(), cancel_token,
@@ -2141,7 +2218,7 @@ where
             label, dc, m_tag, fallback_dst, secure_port
         );
         return tcp_fallback(
-            conn_read,
+            std::io::Cursor::new(prefix).chain(conn_read),
             conn_write,
             &fallback_dst,
             secure_port,
@@ -3314,5 +3391,44 @@ mod rc2_pool_regression {
         assert_eq!(pool.generation.load(Ordering::SeqCst), 1);
         assert!(pool.refill_failures.lock().await.is_empty());
         cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod rc4_setup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_interrupts_pending_setup() {
+        let (mut client, mut reader) = tokio::io::duplex(16);
+        let token = CancellationToken::new();
+        client.write_all(b"abc").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut prefix = vec![];
+        let err = setup_while_connected(&mut reader, &mut prefix, &token, std::future::pending::<()>())
+            .await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(prefix, b"abc");
+        token.cancel();
+        let err = setup_while_connected(&mut reader, &mut prefix, &token, std::future::ready(()))
+            .await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[tokio::test]
+    async fn setup_prefix_is_bounded_and_delivered_once_in_order() {
+        let (mut client, mut reader) = tokio::io::duplex(65536);
+        let token = CancellationToken::new();
+        let data: Vec<u8> = (0..40000).map(|i| (i % 251) as u8).collect();
+        client.write_all(&data).await.unwrap();
+        let mut prefix = vec![];
+        for _ in 0..2 {
+            setup_while_connected(&mut reader, &mut prefix, &token, std::future::ready(())).await.unwrap();
+        }
+        assert_eq!(prefix.len(), 32768);
+        client.shutdown().await.unwrap();
+        let mut received = vec![];
+        std::io::Cursor::new(prefix).chain(reader).read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, data);
     }
 }

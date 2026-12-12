@@ -105,9 +105,13 @@ impl Report {
         let begin = age.saturating_sub(60);
         let mut graph = vec![0u64; (age - begin) as usize];
         let mut bands = [[0u64; 2]; 4];
+        let mut last_senders = 0;
+        let mut peak_senders = 0;
         for b in &self.graph {
             if b.second < begin || b.second >= age { continue; }
             graph[(b.second - begin) as usize] = b.bytes;
+            if b.second + 1 == age { last_senders = b.senders; }
+            peak_senders = peak_senders.max(b.senders);
             let row = &mut bands[band(b.senders)];
             row[0] += 1;
             row[1] += b.bytes;
@@ -121,7 +125,7 @@ impl Report {
         let dc: Vec<_> = self.dc.iter().map(|(id, d)|
             json!([id, d.sessions, d.bytes, d.remote_errors])).collect();
         json!({"seconds":age, "rates":self.totals.rates(now), "graph":graph,
-            "bands":bands, "live":live, "dc":dc, "gaps":self.gaps})
+            "sending":last_senders, "peak_sending":peak_senders, "bands":bands, "live":live, "dc":dc, "gaps":self.gaps})
     }
 }
 
@@ -195,6 +199,10 @@ mod tests {
         r.reply(250);
         let v = r.snapshot(3500);
         assert_eq!(v["graph"], json!([100,0,600]));
+        assert_eq!(v["sending"], 3);
+        assert_eq!(v["peak_sending"], 3);
+        assert_eq!(r.snapshot(5000)["sending"], 0);
+        assert_eq!(r.snapshot(65000)["peak_sending"], 0);
         assert_eq!(v["bands"][0], json!([1,100]));
         assert_eq!(v["bands"][1], json!([1,600]));
         assert_eq!(v["live"][0][2], 33);
