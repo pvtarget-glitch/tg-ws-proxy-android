@@ -63,11 +63,12 @@ impl Scheduler {
         let acquire = async {
             // Reserve retry capacity first so retries cannot occupy every media slot.
             let extra = if retry { Some(self.retry.acquire().await.ok()?) } else { None };
-            let lane = self.media.acquire().await.ok()?;
             // FIFO pacing. A cancelled waiter leaves no future reservation.
             let mut next = self.next.lock().await;
             if let Some(at) = *next { tokio::time::sleep_until(at).await; }
-            let delay = 120 + 80 * self.failures.load(Relaxed).min(4) as u64;
+            // Do not occupy a network slot during a pacing sleep.
+            let lane = self.media.acquire().await.ok()?;
+            let delay = 120 + 30 * self.failures.load(Relaxed).min(4) as u64;
             *next = Some(Instant::now() + Duration::from_millis(delay));
             drop(next);
             crate::ldebug!("ARCH SCHED event=admit retry={} wait_ms={} spacing_ms={} used={}",
@@ -155,9 +156,27 @@ mod tests {
         s.outcome(true);
         s.outcome(true);
         drop(s.media(false).await.unwrap());
-        assert!(start.elapsed() >= Duration::from_millis(440));
+        assert!(start.elapsed() >= Duration::from_millis(240));
         let next = Instant::now();
         drop(s.media(false).await.unwrap());
         assert!(next.elapsed() < Duration::from_millis(150));
     }
+}
+
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn alpha2_pacing_wait_does_not_reserve_an_idle_socket() {
+    let scheduler = Scheduler::new();
+    let _first = scheduler.media(false).await.unwrap();
+    let next = scheduler.media(false);
+    tokio::pin!(next);
+    tokio::select! {
+        _ = &mut next => panic!("missing pacing"),
+        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    assert_eq!(scheduler.media.available_permits(), MEDIA - 1);
+    assert_eq!(scheduler.queued(), 1);
+    let _second = next.await.unwrap();
+    assert_eq!(scheduler.media.available_permits(), MEDIA - 2);
 }

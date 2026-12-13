@@ -1289,6 +1289,8 @@ where
     let cancel_token_down = cancel_token.clone();
     let down_bytes = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let down_packets = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let complete_bytes = Arc::new(AtomicU64::new(0));
+    let complete_bytes_c = complete_bytes.clone();
     let client_bytes = Arc::new(AtomicU64::new(0));
     let client_bytes_c = client_bytes.clone();
     let down_bytes_c = down_bytes.clone();
@@ -1299,11 +1301,16 @@ where
     let pending_down = pending_chat.clone();
     let media_down = progress.clone();
     relay_tasks.spawn(async move {
+        let mut cursor = is_media.then(MediaCursor::default);
+        let mut unfinished = 0u64;
         loop {
             let recv_res = tokio::select! {
                 _ = cancel_token_down.cancelled() => break,
                 _ = cancel_down.cancelled() => break,
-                r = ws_down.recv_with_timeout(BRIDGE_READ_TIMEOUT) => r,
+                r = ws_down.recv_relay(
+                    if unfinished > 0 { Duration::from_secs(45) } else { BRIDGE_READ_TIMEOUT },
+                    cursor.as_mut(),
+                ) => r,
             };
             let mut data = match recv_res {
                 Ok(d) => d,
@@ -1330,6 +1337,13 @@ where
                     break;
                 }
             };
+            unfinished += data.len() as u64;
+            if cursor.as_ref().map_or(true, |c| c.complete) {
+                down_packets_c.fetch_add(1, Ordering::Relaxed);
+                complete_bytes_c.fetch_add(unfinished, Ordering::Relaxed);
+                unfinished = 0;
+            }
+            if is_media && data.is_empty() { continue; }
             if watch_chat {
                 pending_down.lock().await.received();
             }
@@ -1353,7 +1367,6 @@ where
             } else {
                 STATS.ws_regular_down_bytes.fetch_add(n as i64, Ordering::Relaxed);
             }
-            down_packets_c.fetch_add(1, Ordering::Relaxed);
             *la_down.lock().await = tokio::time::Instant::now();
 
             tg_dec.xor(&mut data);
@@ -1412,8 +1425,8 @@ where
             else if close_reason.starts_with("client:") { "client_io" }
             else if client_eof.load(Ordering::Relaxed) { "client_eof" }
             else if idle { "idle" } else { "unknown" };
-        linfo!("ARCH MEDIA event=delivery ws_id={} payload_bytes={} assembled_bytes={} client_bytes={} payload_idle_ms={}",
-            ws.diagnostic_id(), ws.payload_bytes(), down_bytes.load(Ordering::Relaxed),
+        linfo!("ARCH MEDIA event=delivery ws_id={} payload_bytes={} assembled_bytes={} client_bytes={} payload_idle_ms={} streaming=true",
+            ws.diagnostic_id(), ws.payload_bytes(), complete_bytes.load(Ordering::Relaxed),
             client_bytes.load(Ordering::Relaxed), ws.payload_idle_ms());
         linfo!("ARCH MEDIA event=transfer_end ws_id={} dc={} origin={} {}",
             ws.diagnostic_id(), dc, origin, progress.lock().summary(elapsed_ms()));

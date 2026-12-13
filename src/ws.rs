@@ -644,18 +644,27 @@ impl RawWebSocket {
         let _ = shutdown_match(&mut writer).await;
     }
 
-    // recv с дедлайном чтения (для bridge).
-    // ВАЖНО: таймаут оборачивает только чтение ОДНОГО фрейма целиком под
-    // удержанием lock, чтобы НЕ дропать future посреди read_exact (иначе
-    // теряются уже прочитанные байты BufReader → рассинхрон потока).
     pub async fn recv_with_timeout(&self, dur: Duration) -> Result<Vec<u8>, WsError> {
+        self.recv_relay(dur, None).await
+    }
+
+    pub(crate) async fn recv_relay(&self, dur: Duration, mut media: Option<&mut MediaCursor>) -> Result<Vec<u8>, WsError> {
         loop {
             if self.is_closed() {
                 return Err(WsError::Canceled);
             }
             let frame = {
                 let mut reader = self.reader.lock().await;
-                match tokio::time::timeout(dur, read_frame_match(&mut reader, &self.payload_at)).await {
+                let read = async {
+                    match media.as_deref_mut() {
+                        Some(cursor) => match &mut *reader {
+                            WsReader::Tls(r) => cursor.read(r, &self.payload_at).await,
+                            WsReader::Plain(r) => cursor.read(r, &self.payload_at).await,
+                        },
+                        None => read_frame_match(&mut reader, &self.payload_at).await,
+                    }
+                };
+                match tokio::time::timeout(dur, read).await {
                     Ok(Ok(v)) => v,
                     Ok(Err(e)) => {
                         ldebug!("RC4 WS id={} event=frame_read_error class={}", self.id, error_class(&e));
@@ -690,6 +699,7 @@ impl RawWebSocket {
                 }
                 OP_PONG => { self.observe_pong(&payload); continue; },
                 OP_CONT | OP_TEXT | OP_BINARY => {
+                    if media.is_some() { return Ok(payload); }
                     let mut frag = self.frag.lock().await;
                     if fin && frag.is_empty() {
                         return Ok(payload);
@@ -737,11 +747,83 @@ async fn read_frame_match(reader: &mut WsReader, progress: &parking_lot::Mutex<(
     }
 }
 
-// Чтение одного фрейма (generic над TLS/plain reader).
-async fn read_frame_generic<R>(reader: &mut BufReader<R>, progress: &parking_lot::Mutex<(Option<tokio::time::Instant>, u64)>) -> Result<(u8, Vec<u8>, bool), WsError>
-where
-    R: AsyncReadExt + Unpin,
-{
+type PayloadProgress = parking_lot::Mutex<(Option<tokio::time::Instant>, u64)>;
+
+struct Header {
+    opcode: u8,
+    fin: bool,
+    length: u64,
+    mask: Option<[u8; 4]>,
+    reserved: bool,
+}
+
+// Only the downstream media relay owns this cursor. Abandon the entire
+// connection on cancellation or read error, never resume a partial header.
+#[derive(Default)]
+pub(crate) struct MediaCursor {
+    frame: Option<Header>,
+    offset: usize,
+    fragmented: bool,
+    message_bytes: u64,
+    pub(crate) complete: bool,
+}
+
+impl MediaCursor {
+    async fn read<R: AsyncRead + Unpin>(
+        &mut self, reader: &mut BufReader<R>, progress: &PayloadProgress,
+    ) -> Result<(u8, Vec<u8>, bool), WsError> {
+        if self.frame.is_none() {
+            let h = read_header(reader).await?;
+            if h.reserved { return Err(WsError::Other("unexpected WS extension".into())); }
+            match h.opcode {
+                OP_CLOSE | OP_PING | OP_PONG => {
+                    if !h.fin || h.length > 125 || (h.opcode == OP_CLOSE && h.length == 1) {
+                        return Err(WsError::Other("invalid WS control frame".into()));
+                    }
+                    let mut data = vec![0; h.length as usize];
+                    reader.read_exact(&mut data).await?;
+                    if let Some(key) = h.mask { xor_mask_in_place(&mut data, &key); }
+                    return Ok((h.opcode, data, true));
+                }
+                OP_BINARY | OP_TEXT if !self.fragmented => self.message_bytes = 0,
+                OP_CONT if self.fragmented => {}
+                _ => return Err(WsError::Other("invalid WS fragment sequence".into())),
+            }
+            self.message_bytes += h.length;
+            if self.message_bytes > MAX_MESSAGE_LEN {
+                return Err(WsError::Other("WS message too large".into()));
+            }
+            self.fragmented = !h.fin;
+            self.offset = 0;
+            self.frame = Some(h);
+        }
+        let h = self.frame.as_ref().unwrap();
+        let remaining = h.length as usize - self.offset;
+        // A single read returns available bytes even if most of the frame
+        // is still in flight. Backpressure comes from the local socket.
+        let mut data = vec![0; remaining.min(16 * 1024)];
+        if remaining > 0 {
+            let n = reader.read(&mut data).await?;
+            if n == 0 { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
+            data.truncate(n);
+            if let Some(mut key) = h.mask {
+                key.rotate_left(self.offset % 4);
+                xor_mask_in_place(&mut data, &key);
+            }
+            self.offset += n;
+            let mut state = progress.lock();
+            state.0 = Some(tokio::time::Instant::now());
+            state.1 += n as u64;
+        }
+        let opcode = h.opcode;
+        let end = self.offset == h.length as usize;
+        self.complete = end && h.fin;
+        if end { self.frame = None; }
+        Ok((opcode, data, self.complete))
+    }
+}
+
+async fn read_header<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Result<Header, WsError> {
     let mut hdr = [0u8; 2];
     reader.read_exact(&mut hdr).await?;
 
@@ -768,6 +850,15 @@ where
     if length > MAX_FRAME_PAYLOAD {
         return Err(WsError::Other(format!("frame too large: {} bytes", length)));
     }
+    Ok(Header { opcode, fin, length, mask: has_mask.then_some(mask_key), reserved: hdr[0] & 0x70 != 0 })
+}
+
+// Чтение одного фрейма (generic над TLS/plain reader).
+async fn read_frame_generic<R>(reader: &mut BufReader<R>, progress: &parking_lot::Mutex<(Option<tokio::time::Instant>, u64)>) -> Result<(u8, Vec<u8>, bool), WsError>
+where
+    R: AsyncReadExt + Unpin,
+{
+    let Header { opcode, fin, length, mask, .. } = read_header(reader).await?;
     let mut payload = vec![0u8; length as usize];
     // Slow data frames can take many seconds. Control traffic never
     // counts as a response to an application request.
@@ -782,7 +873,7 @@ where
             state.1 += n as u64;
         }
     }
-    if has_mask {
+    if let Some(mask_key) = mask {
         xor_mask_in_place(&mut payload, &mask_key);
     }
     Ok((opcode, payload, fin))
@@ -1694,5 +1785,108 @@ mod alpha_slow_link {
         assert!(fin);
         assert_eq!(data, vec![7; 50_000]);
         assert_eq!(progress.lock().1, 50_000);
+    }
+}
+
+#[cfg(test)]
+mod alpha2_stream {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn alpha2_progress_during_30_second_frame() {
+        let (mut tx, rx) = tokio::io::duplex(8192);
+        let mut reader = BufReader::new(rx);
+        let progress = PayloadProgress::default();
+        let mut cursor = MediaCursor::default();
+        let start = tokio::time::Instant::now();
+        let task = tokio::spawn(async move {
+            tx.write_all(&[0x82, 127]).await.unwrap();
+            tx.write_all(&750000u64.to_be_bytes()).await.unwrap();
+            for _ in 0..300 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                tx.write_all(&[17; 2500]).await.unwrap();
+            }
+        });
+        for i in 1..=300 {
+            let (_, part, done) = cursor.read(&mut reader, &progress).await.unwrap();
+            assert_eq!(part, vec![17; 2500]);
+            assert_eq!(done, i == 300);
+            if i == 1 { assert!(start.elapsed() < Duration::from_secs(1)); }
+            if i == 250 { assert_eq!(progress.lock().1, 625000); }
+        }
+        task.await.unwrap();
+        assert_eq!(progress.lock().1, 750000);
+        assert!(start.elapsed() >= Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn alpha2_truncated_payload_is_not_replayed() {
+        let mut reader = BufReader::new(&[0x82u8, 8, 1, 2, 3][..]);
+        let mut c = MediaCursor::default();
+        let p = PayloadProgress::default();
+        assert_eq!(c.read(&mut reader, &p).await.unwrap(), (OP_BINARY, vec![1,2,3], false));
+        assert!(matches!(c.read(&mut reader, &p).await, Err(WsError::Io(e))
+            if e.kind() == std::io::ErrorKind::UnexpectedEof));
+        assert_eq!(p.lock().1, 3);
+    }
+
+    #[tokio::test]
+    async fn alpha2_reject_invalid_sequences_and_size() {
+        for bytes in [vec![0x80, 0], vec![0x09, 0], vec![0x82,127,0,0,0,0,1,0,0,1],
+                      vec![0x89,126,0,126], vec![0xc2,0]] {
+            let mut reader = BufReader::new(bytes.as_slice());
+            let mut c = MediaCursor::default();
+            let p = PayloadProgress::default();
+            assert!(matches!(c.read(&mut reader, &p).await, Err(WsError::Other(_))));
+            assert_eq!(p.lock().1, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn alpha2_bridge_delivers_before_fin_and_preserves_ctr_across_ping() {
+        use crate::crypto::new_aes_ctr;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let (r, w) = tokio::io::split(BuiltinDpiStream::new(client, None));
+            let ws = RawWebSocket {
+                id: 987654, reader: tokio::sync::Mutex::new(WsReader::Plain(BufReader::new(r))),
+                writer: tokio::sync::Mutex::new(WsWriter::Plain(w)),
+                frag: tokio::sync::Mutex::new(Vec::new()),
+                payload_at: PayloadProgress::default(),
+                measured_ping: parking_lot::Mutex::new(None),
+                closed: AtomicBool::new(false), secure: false,
+            };
+            let (mut local, relay) = tokio::io::duplex(512);
+            let (rx, tx) = tokio::io::split(relay);
+            let cipher = |n: u8| new_aes_ctr(&[n;32], &[1;16]);
+            let stop = tokio_util::sync::CancellationToken::new();
+            let task = tokio::spawn(crate::proxy::bridge_ws(
+                rx, tx, ws, "test".into(), 2, true, None,
+                cipher(1), cipher(2), cipher(3), cipher(4), stop.clone(),
+            ));
+            let mut expected = (0..107).collect::<Vec<u8>>();
+            let mut first = build_frame(OP_BINARY, &expected[..67], true);
+            first[0] &= 0x7f;
+            let last = build_frame(OP_CONT, &expected[67..], false);
+            cipher(4).xor(&mut expected);
+            cipher(2).xor(&mut expected);
+            // Six bytes of header + three bytes of masked payload.
+            peer.write_all(&first[..9]).await.unwrap();
+            let mut got = vec![0; 107];
+            local.read_exact(&mut got[..3]).await.unwrap();
+            assert_eq!(got[..3], expected[..3]);
+            peer.write_all(&first[9..]).await.unwrap();
+            peer.write_all(&build_frame(OP_PING, b"check", false)).await.unwrap();
+            let mut peer = BufReader::new(peer);
+            let pong = read_frame_generic(&mut peer, &PayloadProgress::default()).await.unwrap();
+            assert_eq!(pong, (OP_PONG, b"check".to_vec(), true));
+            peer.get_mut().write_all(&last).await.unwrap();
+            local.read_exact(&mut got[3..]).await.unwrap();
+            assert_eq!(got, expected);
+            stop.cancel();
+            assert_eq!(task.await.unwrap().down_bytes, 107);
+        }).await.unwrap();
     }
 }
