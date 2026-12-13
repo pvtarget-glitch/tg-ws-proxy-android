@@ -1796,7 +1796,12 @@ where
     R: AsyncReadExt + Unpin + Send + 'static,
     W: AsyncWriteExt + Unpin + Send + 'static,
 {
-    let mut remote = match tcp_connect_any_port(dst, port, &label).await {
+    let dial = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return false,
+        result = tcp_connect_any_port(dst, port, &label) => result,
+    };
+    let mut remote = match dial {
         Some(r) => r,
         None => {
             defer_failed_route_close(&cancel_token).await;
@@ -1806,7 +1811,12 @@ where
     let _ = remote.set_nodelay(true);
 
     STATS.connections_tcp_fallback.fetch_add(1, Ordering::Relaxed);
-    if remote.write_all(init).await.is_err() {
+    let initialized = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return false,
+        result = remote.write_all(init) => result,
+    };
+    if initialized.is_err() {
         defer_failed_route_close(&cancel_token).await;
         return false;
     }
@@ -1938,6 +1948,9 @@ async fn bounded_media_setup<T>(
     setup: impl std::future::Future<Output = std::io::Result<T>>,
 ) -> std::io::Result<T> {
     let Some(end) = deadline else { return setup.await; };
+    if tokio::time::Instant::now() >= end {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
     tokio::select! {
         biased;
         _ = tokio::time::sleep_until(end) => Err(std::io::ErrorKind::TimedOut.into()),
@@ -2076,8 +2089,9 @@ where
                 .map(|d| crate::cf_routes::Target { key: d.clone(), host: d })
                 .collect();
             let what = format!("DC{}{} CF worker", dc, m_tag);
+            let worker_key = format!("worker:{}:{}", is_media, path);
             setup!(crate::cf_routes::connect(
-                &format!("worker:{}:{}", is_media, path),
+                &worker_key,
                 &targets,
                 &path,
                 if is_media { crate::cf_routes::GROUP_WORKER_MEDIA } else { crate::cf_routes::GROUP_WORKER },
