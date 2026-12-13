@@ -1435,7 +1435,7 @@ where
         linfo!("ARCH MEDIA event=transfer_end ws_id={} dc={} origin={} {}",
             ws.diagnostic_id(), dc, origin, progress.lock().summary(elapsed_ms()));
         if let Some(session) = measurement.as_ref() {
-            session.finish(origin == "upstream");
+            session.finish(origin);
         }
         if origin == "upstream" && crate::media_metrics::failure_cluster() {
             linfo!("ARCH MEDIA event=close_cluster window_ms=2000 min_sessions=3");
@@ -2050,13 +2050,13 @@ where
     let scheduler = crate::mobile_scheduler::current();
     let _session = if media_cf_requested && deadline.is_some() {
         let lease = match bounded_media_setup(deadline, setup_while_connected(
-            &mut conn_read, &mut prefix, &cancel_token, scheduler.sessions.acquire(&scheduler.stop),
+            &mut conn_read, &mut prefix, &cancel_token, scheduler.sessions.acquire(dc, &scheduler.stop),
         )).await {
             Ok(Some(lease)) => lease,
             Ok(None) => return false,
             Err(e) => {
-                linfo!("ARCH MEDIA event=lease_cancelled reason={:?} wait_ms={} [{}]",
-                    e.kind(), started.elapsed().as_millis(), label);
+                linfo!("ARCH MEDIA event=lease_cancelled dc={} reason={:?} wait_ms={} [{}]",
+                    dc, e.kind(), started.elapsed().as_millis(), label);
                 return false;
             }
         };

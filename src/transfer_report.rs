@@ -61,6 +61,11 @@ struct Dc {
 #[derive(Default)]
 struct Report {
     totals: Windows,
+    large_messages: u64,
+    large_bytes: u64,
+    interrupted: u64,
+    interrupted_bytes: u64,
+    stopped_bytes: u64,
     graph: VecDeque<Bucket>,
     live: BTreeMap<u64, Stream>,
     dc: BTreeMap<i32, Dc>,
@@ -107,6 +112,10 @@ impl Report {
             s.last_input = Some(now);
         }
         if complete {
+            if bytes >= 32 * 1024 {
+                self.large_messages += 1;
+                self.large_bytes += bytes;
+            }
             s.completed += 1;
             s.partial = 0;
             s.expected = None;
@@ -114,6 +123,20 @@ impl Report {
             s.partial = bytes;
             s.expected = expected;
         }
+    }
+
+    fn close(&mut self, id: u64, origin: &str) -> Option<Stream> {
+        let s = self.live.remove(&id)?;
+        if origin == "upstream" { self.dc.entry(s.dc).or_default().remote_errors += 1; }
+        if s.partial > 0 {
+            if origin == "service" {
+                self.stopped_bytes += s.partial;
+            } else {
+                self.interrupted += 1;
+                self.interrupted_bytes += s.partial;
+            }
+        }
+        Some(s)
     }
 
     fn flowing(&self, now: u64) -> usize {
@@ -154,6 +177,10 @@ impl Report {
         let dc: Vec<_> = self.dc.iter().map(|(id, d)|
             json!([id, d.sessions, d.bytes, d.remote_errors])).collect();
         json!({"seconds":age, "rates":self.totals.rates(now), "graph":graph,
+            "large_messages":self.large_messages, "large_bytes":self.large_bytes,
+            "interrupted":self.interrupted, "interrupted_bytes":self.interrupted_bytes,
+            "stopped_bytes":self.stopped_bytes,
+            "oldest_ms":crate::mobile_scheduler::current().sessions.oldest_ms(),
             "sessions":crate::mobile_scheduler::current().sessions.stats(),
             "flowing":self.flowing(now),
             "dial_queue":crate::mobile_scheduler::current().queued(),
@@ -172,10 +199,9 @@ impl Session {
         REPORT.lock().open(id, dc);
         Self(id)
     }
-    pub fn finish(&self, remote: bool) {
+    pub fn finish(&self, origin: &str) {
         let mut report = REPORT.lock();
-        if let Some(s) = report.live.remove(&self.0) {
-            if remote { report.dc.entry(s.dc).or_default().remote_errors += 1; }
+        if let Some(s) = report.close(self.0, origin) {
             let rates = s.totals.rates(ms());
             crate::linfo!("ARCH MEDIA event=message_end ws_id={} completed={} partial_bytes={} expected_bytes={} input_idle_ms={} max_gap_ms={}",
                 self.0, s.completed, s.partial, s.expected.map_or(-1, |v| v as i64),
@@ -286,4 +312,24 @@ fn alpha3_partial_fragment_final_size_and_idle() {
     assert_eq!(r.live[&17].max_gap, 5700);
     assert_eq!(r.live[&17].partial, 0);
     assert_eq!(r.live[&17].completed, 1);
+}
+
+#[test]
+fn alpha4_large_messages_exclude_partial_and_separate_stop() {
+    let mut r = Report::default();
+    r.open(1, 2);
+    r.message(1, 100, 32767, Some(32767), true, true);
+    r.message(1, 200, 20000, Some(32768), false, true);
+    r.message(1, 250, 32768, Some(32768), true, true);
+    r.message(1, 300, 45000, None, false, true);
+    r.close(1, "client_eof");
+    r.open(2, 4);
+    r.message(2, 400, 123, Some(524288), false, true);
+    r.close(2, "service");
+    let v = r.snapshot(500);
+    assert_eq!(v["large_messages"], 1);
+    assert_eq!(v["large_bytes"], 32768);
+    assert_eq!(v["interrupted"], 1);
+    assert_eq!(v["interrupted_bytes"], 45000);
+    assert_eq!(v["stopped_bytes"], 123);
 }

@@ -112,6 +112,10 @@ fun SettingsTab(settingsStore: SettingsStore) {
                     Text(label)
                 }
             }
+            if (mediaLimit == 1) {
+                Text("После 1,5 с ожидания доступно четвёртое место. Пятое помогает при паузах или запросах к другому дата-центру.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
             Text(if (isRunning) "Для изменения останови прокси." else "Настройка применяется при запуске.",
                 style = MaterialTheme.typography.bodySmall)
         }

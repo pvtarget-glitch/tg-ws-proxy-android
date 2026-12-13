@@ -76,6 +76,9 @@ private fun Details(data: JSONObject) {
         }
         Metric("Лимит на мобильной сети", mode)
         Metric("Занято мест / ждут места", "${sessions.optInt(1)} / ${sessions.optInt(2)}")
+        if (sessions.optInt(2) > 0) {
+            Metric("Самое долгое ожидание", "%.1f с".format(data.optLong("oldest_ms") / 1000.0))
+        }
         Metric("Получали данные за 3 с", data.optInt("flowing").toString())
     }
     Metric("В очереди на подключение", data.optInt("waiting").toString())
@@ -89,6 +92,12 @@ private fun Details(data: JSONObject) {
     Metric("Передавали за последнюю секунду", data.optInt("sending").toString())
     Metric("Максимум за минуту", data.optInt("peak_sending").toString())
     Chart(data.getJSONArray("graph"))
+    Heading("Сообщения WebSocket")
+    Metric("Завершено от 32 КиБ", data.optLong("large_messages").toString())
+    Metric("Их объём", "%.2f МиБ".format(data.optLong("large_bytes") / 1048576.0))
+    Metric("Прервано до остановки", data.optLong("interrupted").toString())
+    Metric("В прерванных сообщениях", "%.2f МиБ".format(data.optLong("interrupted_bytes") / 1048576.0))
+    Text("Одному файлу могут соответствовать несколько сообщений. Счётчики не подтверждают сохранение файла.", style = MaterialTheme.typography.bodySmall)
     Heading("С первого байта медиа")
     Metric("Первые 5 с", if (rates.isNull(0)) "…" else mbps(rates.getLong(0)))
     Metric("Следующие 60 с", if (rates.isNull(1)) "ещё ${65 - seconds} с" else mbps(rates.getLong(1)))
