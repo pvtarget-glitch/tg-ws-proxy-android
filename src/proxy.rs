@@ -788,7 +788,7 @@ impl CfWorkerPool {
         let pool = self.clone();
         let cancel = self.cancel_token.clone();
         tokio::spawn(async move {
-            let _cancel = cancel;
+            if cancel.is_cancelled() { return; }
             {
                 let map = pool.idle.lock().await;
                 let cur = map.get(&dc).map(|b| b.len()).unwrap_or(0);
@@ -797,10 +797,12 @@ impl CfWorkerPool {
                     return;
                 }
             }
-            if let Some((ws, domain)) = pool
-                .connect_one(worker_domains.clone(), fallback_dst.clone(), dc)
-                .await
-            {
+            let connected = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                result = pool.connect_one(worker_domains.clone(), fallback_dst.clone(), dc) => result,
+            };
+            if let Some((ws, domain)) = connected {
                 let mut map = pool.idle.lock().await;
                 map.entry(dc)
                     .or_insert_with(VecDeque::new)
@@ -1105,7 +1107,8 @@ where
     let watch_stalled = stalled.clone();
     let media_watch = progress.clone();
     let watch_ws = ws.clone();
-    let watchdog = tokio::spawn(async move {
+    let mut relay_tasks = tokio::task::JoinSet::new();
+    relay_tasks.spawn(async move {
         if !watch_chat {
             loop {
                 tokio::select! {
@@ -1151,7 +1154,7 @@ where
     // ping уходил примерно на 60-й секунде — когда сервер уже закрывал
     // простаивающее соединение (upstream: ws_close на 60 с). Теперь проверка
     // раз в BRIDGE_PING_CHECK, ping при простое от BRIDGE_PING_IDLE.
-    let ping_task = tokio::spawn(async move {
+    relay_tasks.spawn(async move {
         let mut interval = tokio::time::interval(BRIDGE_PING_CHECK);
         interval.tick().await;
         let mut last_ping = tokio::time::Instant::now();
@@ -1201,7 +1204,7 @@ where
     let media_up = progress.clone();
     let client_eof = Arc::new(AtomicBool::new(false));
     let eof = client_eof.clone();
-    let up_task = tokio::spawn(async move {
+    relay_tasks.spawn(async move {
         let mut buf = vec![0u8; WS_BRIDGE_CHUNK_SIZE];
         loop {
             let read_res = tokio::select! {
@@ -1293,7 +1296,7 @@ where
     let close_reason_down_c = close_reason_down.clone();
     let pending_down = pending_chat.clone();
     let media_down = progress.clone();
-    let down_task = tokio::spawn(async move {
+    relay_tasks.spawn(async move {
         loop {
             let recv_res = tokio::select! {
                 _ = cancel_token_down.cancelled() => break,
@@ -1373,14 +1376,7 @@ where
         _ = wait_for_bridge_idle(&last_activity) => true,
     };
     cancel.cancel();
-    up_task.abort();
-    down_task.abort();
-    ping_task.abort();
-    watchdog.abort();
-    let _ = up_task.await;
-    let _ = down_task.await;
-    let _ = ping_task.await;
-    let _ = watchdog.await;
+    relay_tasks.shutdown().await;
 
     let close_reason = {
         let up_r = close_reason_up.lock().await.clone();
@@ -1937,6 +1933,18 @@ where
     }
 }
 
+async fn bounded_media_setup<T>(
+    deadline: Option<tokio::time::Instant>,
+    setup: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    let Some(end) = deadline else { return setup.await; };
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(end) => Err(std::io::ErrorKind::TimedOut.into()),
+        value = setup => value,
+    }
+}
+
 pub async fn do_fallback<R, W>(
     pools: &ProxyPools,
     mut conn_read: R,
@@ -1958,20 +1966,28 @@ where
     R: AsyncReadExt + Unpin + Send + 'static,
     W: AsyncWriteExt + Unpin + Send + 'static,
 {
+    let started = tokio::time::Instant::now();
+    let deadline = (is_media && MOBILE_NETWORK.load(Ordering::Relaxed))
+        .then(|| started + Duration::from_secs(8));
     let mut prefix = Vec::<u8>::new();
     macro_rules! setup {
         ($future:expr) => {{
             if is_media {
-                match setup_while_connected(&mut conn_read, &mut prefix, &cancel_token, $future).await {
+                match bounded_media_setup(deadline,
+                    setup_while_connected(&mut conn_read, &mut prefix, &cancel_token, $future)).await {
                     Ok(value) => value,
                     Err(e) => {
-                        linfo!("ARCH MEDIA event=setup_cancelled dc={} reason={:?} buffered={}",
-                            dc, e.kind(), prefix.len());
+                        linfo!("ARCH MEDIA event=setup_cancelled dc={} reason={:?} buffered={} setup_ms={} [{}]",
+                            dc, e.kind(), prefix.len(), started.elapsed().as_millis(), label);
                         return false;
                     }
                 }
             } else {
-                $future.await
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return false,
+                    result = $future => result,
+                }
             }
         }};
     }
@@ -2081,8 +2097,12 @@ where
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
             if (!personal || (crate::cfproxy::personal_worker_available(&worker_domain)
                     && (secure || crate::cfproxy::personal_worker_plain_allowed())))
-                && ws.send(relay_init).await.is_ok() {
-                if let Some(p) = media_cf_permit.as_mut() { p.release_setup_lanes(); }
+                && setup!(ws.send(relay_init)).is_ok() {
+                if let Some(p) = media_cf_permit.as_mut() {
+                    p.release_setup_lanes();
+                    linfo!("ARCH MEDIA event=ready dc={} ws_id={} setup_ms={} [{}]",
+                        dc, ws.diagnostic_id(), started.elapsed().as_millis(), label);
+                }
                 let outcome = bridge_ws(
                     std::io::Cursor::new(prefix).chain(conn_read),
                     conn_write,
@@ -2116,7 +2136,7 @@ where
             if let Some(p) = media_cf_permit.as_ref() {
                 p.record_route(&route, now_monotonic(), true);
             }
-            ws.close().await;
+            let _ = setup!(ws.close());
             // No client bytes have been consumed; continue to the next transport.
         }
     }
@@ -2145,8 +2165,12 @@ where
             let route = format!("cf:{}", chosen_domain);
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
             linfo!(" DC{}{} подключен через CF {}", dc, m_tag, chosen_domain);
-            if ws.send(relay_init).await.is_ok() {
-                if let Some(p) = media_cf_permit.as_mut() { p.release_setup_lanes(); }
+            if setup!(ws.send(relay_init)).is_ok() {
+                if let Some(p) = media_cf_permit.as_mut() {
+                    p.release_setup_lanes();
+                    linfo!("ARCH MEDIA event=ready dc={} ws_id={} setup_ms={} [{}]",
+                        dc, ws.diagnostic_id(), started.elapsed().as_millis(), label);
+                }
                 let outcome = bridge_ws(
                     std::io::Cursor::new(prefix).chain(conn_read), conn_write, ws, label, dc, is_media,
                     splitter.or_else(|| MsgSplitter::new(relay_init, proto)),
@@ -2169,7 +2193,7 @@ where
                 let cooldown = p.record_route(&route, now_monotonic(), true);
                 linfo!("ARCH MEDIA_CF event=init_failed dc={} route={} cooldown_secs={:.0}", dc, route, cooldown);
             }
-            ws.close().await;
+            let _ = setup!(ws.close());
         }
     }
 
@@ -3036,12 +3060,20 @@ pub async fn run_proxy(
         *m = dc_opt_map.clone();
     }
 
-    start_cfproxy_refresh();
+    let mut tasks = tokio::task::JoinSet::new();
+    let refresh_stop = cancel_root.clone();
+    tasks.spawn(async move {
+        tokio::select! {
+            biased;
+            _ = refresh_stop.cancelled() => (),
+            _ = start_cfproxy_refresh() => (),
+        }
+    });
 
     {
         let p = pools.clone();
         let map = dc_opt_map.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             p.warmup(&map).await;
         });
     }
@@ -3080,7 +3112,7 @@ pub async fn run_proxy(
     }
 
     let cancel_stats = cancel_root.clone();
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.tick().await;
         loop {
@@ -3095,15 +3127,19 @@ pub async fn run_proxy(
 
     loop {
         tokio::select! {
+            biased;
             _ = cancel_root.cancelled() => {
                 break;
+            }
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(e) = result { lwarn!("ARCH SERVICE task_error={}", e); }
             }
             accept = listener.accept() => {
                 match accept {
                     Ok((conn, _)) => {
                         let p = pools.clone();
                         let cancel = cancel_root.child_token();
-                        tokio::spawn(async move {
+                        tasks.spawn(async move {
                             handle_client(p, conn, cancel).await;
                         });
                     }
@@ -3117,9 +3153,20 @@ pub async fn run_proxy(
 
     drop(listener);
     cancel_root.cancel();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    finish_service_tasks(&mut tasks).await;
+    linfo!("ARCH SERVICE event=tasks_drained");
     pools.close_all().await;
     Ok(())
+}
+
+async fn finish_service_tasks(tasks: &mut tokio::task::JoinSet<()>) {
+    // Let relays record their final counters, then abort incomplete handshakes.
+    if tokio::time::timeout(Duration::from_millis(250), async {
+        while tasks.join_next().await.is_some() {}
+    }).await.is_err() {
+        linfo!("ARCH SERVICE event=abort_pending count={}", tasks.len());
+        tasks.shutdown().await;
+    }
 }
 
 pub fn parse_cidr_pool(cidrs_str: &str) -> HashMap<i32, String> {
@@ -3430,5 +3477,40 @@ mod rc4_setup_tests {
         let mut received = vec![];
         std::io::Cursor::new(prefix).chain(reader).read_to_end(&mut received).await.unwrap();
         assert_eq!(received, data);
+    }
+}
+
+#[cfg(test)]
+mod rc5_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn rc5_stop_drops_stuck_clients() {
+        let mut tasks = tokio::task::JoinSet::new();
+        let marker = Arc::new(());
+        for _ in 0..3 {
+            let held = marker.clone();
+            tasks.spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            });
+        }
+        finish_service_tasks(&mut tasks).await;
+        assert!(tasks.is_empty());
+        assert_eq!(Arc::strong_count(&marker), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rc5_setup_deadline_is_shared() {
+        let start = tokio::time::Instant::now();
+        let end = Some(start + Duration::from_secs(8));
+        bounded_media_setup(end, async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok(())
+        }).await.unwrap();
+        let result = bounded_media_setup::<()>(end, std::future::pending()).await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(start.elapsed(), Duration::from_secs(8));
+        assert!(bounded_media_setup(end, async { Ok(()) }).await.is_err());
     }
 }

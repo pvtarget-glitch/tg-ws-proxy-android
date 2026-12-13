@@ -316,6 +316,29 @@ async fn attempt(host: String, path: String, secure: bool, per_try: Duration) ->
     }
 }
 
+// Only count concurrent handshakes. Established downloads never occupy a slot here.
+static MEDIA_DIALS: Lazy<Mutex<HashMap<String, usize>>> = Lazy::new(Default::default);
+struct MediaDial(String);
+impl MediaDial {
+    fn begin(key: &str) -> Self {
+        *MEDIA_DIALS.lock().entry(key.to_owned()).or_default() += 1;
+        Self(key.to_owned())
+    }
+    fn prefer_idle(targets: &mut [&Target]) {
+        let counts = MEDIA_DIALS.lock();
+        targets.sort_by_key(|t| counts.get(&t.key).copied().unwrap_or(0));
+    }
+}
+impl Drop for MediaDial {
+    fn drop(&mut self) {
+        let mut counts = MEDIA_DIALS.lock();
+        if let Some(n) = counts.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 { counts.remove(&self.0); }
+        }
+    }
+}
+
 /// Media callers already hold a global relay lane. Dial only one upstream
 /// socket at a time; do not race speculative media connections or retry 429s.
 async fn race_media(
@@ -342,7 +365,10 @@ async fn race_media(
         if public_media && primary && !secure && !auto && !tls_timed_out {
             break;
         }
-        for target in targets {
+        let spread = public_media && MOBILE_NETWORK.load(Ordering::Relaxed);
+        let mut candidates: Vec<_> = targets.iter().collect();
+        if spread { MediaDial::prefer_idle(&mut candidates); }
+        for target in candidates {
             if personal && !crate::cfproxy::personal_worker_available(&target.key) { continue; }
             // Recheck because another session can fail while this one dials.
             if personal && !secure && !crate::cfproxy::personal_worker_plain_allowed() {
@@ -362,6 +388,7 @@ async fn race_media(
                 remaining.min(t.attempt).min(t.budget / 2)
             } else if !is_worker_group(group) { remaining.min(t.attempt) }
             else { remaining.min(t.attempt * 2) };
+            let _dial = spread.then(|| MediaDial::begin(&target.key));
             let result = tokio::time::timeout(
                 attempt_budget,
                 attempt(target.host.clone(), path.to_owned(), secure, t.attempt),
@@ -1327,4 +1354,20 @@ mod tests {
         assert_eq!(p, vec!["mytgproxy.com", "example.ru"]);
         assert_eq!(w, vec!["pavel-tg.workers.dev", "tg.example.net"]);
     }
+}
+
+#[test]
+fn rc5_concurrent_media_prefer_idle_then_restore_order() {
+    let a = Target { key: "rc5-a".into(), host: String::new() };
+    let b = Target { key: "rc5-b".into(), host: String::new() };
+    let c = Target { key: "rc5-c".into(), host: String::new() };
+    let first = MediaDial::begin(&a.key);
+    let second = MediaDial::begin(&b.key);
+    let mut order = [&a, &b, &c];
+    MediaDial::prefer_idle(&mut order);
+    assert_eq!(order[0].key, c.key);
+    drop((first, second));
+    let mut order = [&a, &b, &c];
+    MediaDial::prefer_idle(&mut order);
+    assert_eq!(order[0].key, a.key);
 }

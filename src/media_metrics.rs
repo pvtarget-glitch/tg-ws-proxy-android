@@ -5,6 +5,13 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+static CONNECTING: AtomicUsize = AtomicUsize::new(0);
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+pub fn connecting() -> usize { CONNECTING.load(Relaxed) }
+pub fn pending() -> usize { PENDING.load(Relaxed) }
+pub fn waiting() -> usize { WAITING.load(Relaxed) }
+
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 
@@ -14,6 +21,7 @@ impl Gauge {
         n.fetch_add(1, Relaxed);
         Self(n)
     }
+    pub fn connecting() -> Self { Self::enter(&CONNECTING) }
     pub fn active() -> Self { Self::enter(&ACTIVE) }
     pub fn waiting() -> Self { Self::enter(&WAITING) }
 }
@@ -75,21 +83,25 @@ pub fn failure_cluster() -> bool {
 pub fn snapshot() -> String {
     let h = HISTORY.lock();
     let now = h.start.elapsed().as_secs();
-    format!("media_live={} media_wait={} media_bps5={} media_bps15={} media_bps60={}",
-        ACTIVE.load(Relaxed), WAITING.load(Relaxed), h.rate(now, 5), h.rate(now, 15), h.rate(now, 60))
+    format!("media_live={} media_wait={} media_connecting={} media_pending={} media_bps5={} media_bps15={} media_bps60={}",
+        ACTIVE.load(Relaxed), waiting(), connecting(), pending(), h.rate(now, 5), h.rate(now, 15), h.rate(now, 60))
 }
 
 #[derive(Default)]
 pub struct Progress {
     last_down: Option<u64>,
     pending: Option<u64>,
+    pending_gauge: Option<Gauge>,
     warned: bool,
     max_gap: u64,
     replies: u64,
 }
 impl Progress {
     pub fn sent(&mut self, now: u64, generation: u64) {
-        if self.replies == generation { self.pending.get_or_insert(now); }
+        if self.replies == generation && self.pending.is_none() {
+            self.pending = Some(now);
+            self.pending_gauge = Some(Gauge::enter(&PENDING));
+        }
     }
     pub fn generation(&self) -> u64 { self.replies }
     pub fn received(&mut self, now: u64) -> Option<u64> {
@@ -98,6 +110,7 @@ impl Progress {
         self.max_gap = self.max_gap.max(gap);
         self.last_down = Some(now);
         self.pending = None;
+        self.pending_gauge = None;
         std::mem::take(&mut self.warned).then_some(gap)
     }
     pub fn pending_gap(&self, now: u64) -> Option<u64> {
@@ -190,4 +203,19 @@ fn response_deadlines_ignore_idle_and_protect_slow_frames() {
     assert_eq!(p.expired(275000, 45000), Some("next_response"));
     p.received(275001);
     assert_eq!(p.phase(), "idle");
+}
+
+#[test]
+fn rc5_pending_tracks_sessions_and_ignores_late_write_completion() {
+    let mut streams = [Progress::default(), Progress::default(), Progress::default()];
+    for stream in &mut streams {
+        stream.sent(1, 0);
+        stream.sent(2, 0);
+        assert_eq!(stream.pending, Some(1));
+    }
+    streams[1].received(5);
+    streams[1].sent(6, 0);
+    assert_eq!(streams.iter().filter(|s| s.pending_gauge.is_some()).count(), 2);
+    streams[1].sent(7, 1);
+    assert!(streams[1].pending_gauge.is_some());
 }

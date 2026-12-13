@@ -68,6 +68,9 @@ private fun Details(data: JSONObject) {
     val dc = data.getJSONArray("dc")
     val bands = data.getJSONArray("bands")
     val gaps = data.getJSONArray("gaps")
+    Metric("В очереди на подключение", data.optInt("waiting").toString())
+    Metric("Подключаются", data.optInt("connecting").toString())
+    Metric("Ждут ответа после отправки", data.optInt("pending").toString())
     if (seconds == 0L) {
         Text("Ожидаем передачу медиа. Запусти загрузку большого файла в Telegram.")
         return

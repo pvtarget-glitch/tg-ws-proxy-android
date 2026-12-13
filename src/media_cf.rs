@@ -85,6 +85,7 @@ impl MediaCfGate {
         MediaCfPermit {
             gate: self, dc,
             generation: self.generation.load(Ordering::SeqCst),
+            connecting: Some(crate::media_metrics::Gauge::connecting()),
             _lane: Some(lane),
             _public_lane: public_lane,
         }
@@ -150,6 +151,7 @@ pub struct MediaCfPermit<'a> {
     gate: &'a MediaCfGate,
     dc: i32,
     generation: u64,
+    connecting: Option<crate::media_metrics::Gauge>,
     _lane: Option<SemaphorePermit<'a>>,
     _public_lane: Option<SemaphorePermit<'a>>,
 }
@@ -158,6 +160,7 @@ impl MediaCfPermit<'_> {
     /// Release handshake capacity once a relay has started, while retaining
     /// its generation-scoped health recorder.
     pub(crate) fn release_setup_lanes(&mut self) {
+        self.connecting.take();
         self._lane.take();
         self._public_lane.take();
     }
