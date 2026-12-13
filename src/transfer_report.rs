@@ -125,6 +125,7 @@ impl Report {
         let dc: Vec<_> = self.dc.iter().map(|(id, d)|
             json!([id, d.sessions, d.bytes, d.remote_errors])).collect();
         json!({"seconds":age, "rates":self.totals.rates(now), "graph":graph,
+            "dial_queue":crate::mobile_scheduler::current().queued(),
             "waiting":crate::media_metrics::waiting(), "connecting":crate::media_metrics::connecting(),
             "pending":crate::media_metrics::pending(), "sending":last_senders, "peak_sending":peak_senders, "bands":bands, "live":live, "dc":dc, "gaps":self.gaps})
     }

@@ -430,7 +430,7 @@ pub struct RawWebSocket {
     reader: tokio::sync::Mutex<WsReader>,
     writer: tokio::sync::Mutex<WsWriter>,
     frag: tokio::sync::Mutex<Vec<u8>>,
-    payload_at: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    payload_at: parking_lot::Mutex<(Option<tokio::time::Instant>, u64)>,
     measured_ping: parking_lot::Mutex<Option<([u8; 8], std::time::Instant)>>,
     pub closed: AtomicBool,
     pub secure: bool,
@@ -494,8 +494,10 @@ impl RawWebSocket {
         result
     }
 
+    pub fn payload_bytes(&self) -> u64 { self.payload_at.lock().1 }
+
     pub fn payload_idle_ms(&self) -> u64 {
-        self.payload_at.lock().map_or(u64::MAX, |t| t.elapsed().as_millis() as u64)
+        self.payload_at.lock().0.map_or(u64::MAX, |t| t.elapsed().as_millis() as u64)
     }
 
     pub fn unanswered_ping_ms(&self) -> Option<u64> {
@@ -728,7 +730,7 @@ async fn shutdown_match(writer: &mut WsWriter) -> std::io::Result<()> {
     }
 }
 
-async fn read_frame_match(reader: &mut WsReader, progress: &parking_lot::Mutex<Option<tokio::time::Instant>>) -> Result<(u8, Vec<u8>, bool), WsError> {
+async fn read_frame_match(reader: &mut WsReader, progress: &parking_lot::Mutex<(Option<tokio::time::Instant>, u64)>) -> Result<(u8, Vec<u8>, bool), WsError> {
     match reader {
         WsReader::Tls(r) => read_frame_generic(r, progress).await,
         WsReader::Plain(r) => read_frame_generic(r, progress).await,
@@ -736,7 +738,7 @@ async fn read_frame_match(reader: &mut WsReader, progress: &parking_lot::Mutex<O
 }
 
 // Чтение одного фрейма (generic над TLS/plain reader).
-async fn read_frame_generic<R>(reader: &mut BufReader<R>, progress: &parking_lot::Mutex<Option<tokio::time::Instant>>) -> Result<(u8, Vec<u8>, bool), WsError>
+async fn read_frame_generic<R>(reader: &mut BufReader<R>, progress: &parking_lot::Mutex<(Option<tokio::time::Instant>, u64)>) -> Result<(u8, Vec<u8>, bool), WsError>
 where
     R: AsyncReadExt + Unpin,
 {
@@ -775,7 +777,9 @@ where
         if n == 0 { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
         offset += n;
         if matches!(opcode, OP_CONT | OP_TEXT | OP_BINARY) {
-            *progress.lock() = Some(tokio::time::Instant::now());
+            let mut state = progress.lock();
+            state.0 = Some(tokio::time::Instant::now());
+            state.1 += n as u64;
         }
     }
     if has_mask {
@@ -949,7 +953,7 @@ async fn handshake_tls(
             reader: tokio::sync::Mutex::new(WsReader::Tls(bufreader)),
             writer: tokio::sync::Mutex::new(WsWriter::Tls(write_half)),
             frag: tokio::sync::Mutex::new(Vec::new()),
-            payload_at: parking_lot::Mutex::new(None),
+            payload_at: parking_lot::Mutex::new((None, 0)),
             measured_ping: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             secure: true,
@@ -996,7 +1000,7 @@ async fn handshake_plain(
             reader: tokio::sync::Mutex::new(WsReader::Plain(bufreader)),
             writer: tokio::sync::Mutex::new(WsWriter::Plain(write_half)),
             frag: tokio::sync::Mutex::new(Vec::new()),
-            payload_at: parking_lot::Mutex::new(None),
+            payload_at: parking_lot::Mutex::new((None, 0)),
             measured_ping: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             secure: false,
@@ -1623,16 +1627,17 @@ mod rc4_keepalive {
                 id: 0, reader: tokio::sync::Mutex::new(WsReader::Plain(BufReader::new(r))),
                 writer: tokio::sync::Mutex::new(WsWriter::Plain(w)),
                 frag: tokio::sync::Mutex::new(Vec::new()),
-                payload_at: parking_lot::Mutex::new(None),
+                payload_at: parking_lot::Mutex::new((None, 0)),
                 measured_ping: parking_lot::Mutex::new(None),
                 closed: AtomicBool::new(false), secure: false,
             };
             ws.send_measured_ping().await.unwrap();
-            let received = parking_lot::Mutex::new(None);
+            let received = parking_lot::Mutex::new((None, 0));
             let (op, nonce, _) = read_frame_generic(&mut BufReader::new(&mut peer), &received).await.unwrap();
             assert_eq!(op, OP_PING);
             assert_eq!(nonce.len(), 8);
-            assert!(received.lock().is_none());
+            assert!(received.lock().0.is_none());
+            assert_eq!(received.lock().1, 0);
             ws.observe_pong(b"");
             assert!(ws.unanswered_ping_ms().is_some());
             peer.write_all(&build_frame(OP_PONG, &nonce, false)).await.unwrap();
@@ -1647,7 +1652,7 @@ mod rc4_keepalive {
     async fn partial_payload_updates_before_frame_completion() {
         let (mut tx, rx) = tokio::io::duplex(16);
         let mut reader = BufReader::new(rx);
-        let progress = parking_lot::Mutex::new(None);
+        let progress = parking_lot::Mutex::new((None, 0));
         tx.write_all(&[0x82, 4, 1, 2]).await.unwrap();
         let frame = read_frame_generic(&mut reader, &progress);
         tokio::pin!(frame);
@@ -1655,8 +1660,39 @@ mod rc4_keepalive {
             _ = &mut frame => panic!("incomplete frame"),
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
-        assert!(progress.lock().is_some());
+        assert!(progress.lock().0.is_some());
+        assert_eq!(progress.lock().1, 2);
         tx.write_all(&[3,4]).await.unwrap();
         assert_eq!(frame.await.unwrap().1, vec![1,2,3,4]);
+    }
+}
+
+#[cfg(test)]
+mod alpha_slow_link {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn alpha_partial_progress_at_200_kbit() {
+        let (mut tx, rx) = tokio::io::duplex(8192);
+        let mut reader = BufReader::new(rx);
+        let progress = parking_lot::Mutex::new((None, 0));
+        let send = tokio::spawn(async move {
+            tx.write_all(&[0x82, 126, 0xc3, 0x50]).await.unwrap(); // 50,000 bytes
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                tx.write_all(&[7; 2500]).await.unwrap();
+            }
+        });
+        let frame = read_frame_generic(&mut reader, &progress);
+        tokio::pin!(frame);
+        tokio::select! {
+            _ = &mut frame => panic!("message delivered too early"),
+            _ = tokio::time::sleep(Duration::from_millis(1050)) => {}
+        }
+        assert_eq!(progress.lock().1, 25_000);
+        let (_, data, fin) = frame.await.unwrap();
+        send.await.unwrap();
+        assert!(fin);
+        assert_eq!(data, vec![7; 50_000]);
+        assert_eq!(progress.lock().1, 50_000);
     }
 }

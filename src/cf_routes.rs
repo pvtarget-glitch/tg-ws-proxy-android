@@ -351,6 +351,9 @@ async fn race_media(
     let worker_generation = crate::cfproxy::personal_port_generation();
     let auto = CF_AUTO_MODE.load(Ordering::Relaxed);
     let public_media = group == GROUP_CF_MEDIA;
+    let scheduler = (is_media_group(group) && MOBILE_NETWORK.load(Ordering::Relaxed))
+        .then(crate::mobile_scheduler::current);
+    let mut attempts = 0usize;
     let mut tls_timed_out = false;
     let modes = if personal && !crate::cfproxy::personal_worker_plain_allowed() {
         vec![true]
@@ -380,6 +383,19 @@ async fn race_media(
             if !usable(&HEALTH.lock(), group, &target.key, secure, Instant::now()) {
                 continue;
             }
+            let _slot = if let Some(s) = &scheduler {
+                if attempts >= 3 { return None; }
+                let permit = tokio::time::timeout_at(deadline, s.media(attempts > 0)).await.ok()??;
+                // A peer may have invalidated this target during the FIFO wait.
+                if !usable(&HEALTH.lock(), group, &target.key, secure, Instant::now())
+                    || !crate::cfproxy::cfproxy_429_cooldown_remaining(&target.key).is_zero()
+                    || (personal && (!crate::cfproxy::personal_worker_available(&target.key)
+                        || (!secure && !crate::cfproxy::personal_worker_plain_allowed()))) {
+                    continue;
+                }
+                attempts += 1;
+                Some(permit)
+            } else { None };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return None; }
             // Reserve part of the total budget for the fallback port.
@@ -393,6 +409,8 @@ async fn race_media(
                 attempt_budget,
                 attempt(target.host.clone(), path.to_owned(), secure, t.attempt),
             ).await.unwrap_or(Err(WsError::Timeout));
+            if let Some(s) = &scheduler { s.outcome(result.is_ok()); }
+            drop(_slot);
             match result {
                 Ok(ws) => {
                     if personal && (!crate::cfproxy::personal_worker_available(&target.key)
@@ -647,6 +665,33 @@ impl Drop for FlightGuard {
 /// маршруты каждый сам: первый перебирает, остальные ждут его результата и
 /// подключаются к победителю одной попыткой.
 pub async fn connect(
+    flight: &str,
+    targets: &[Target],
+    path: &str,
+    group: &'static str,
+    label: &str,
+    what: &str,
+    quiet: bool,
+) -> Option<(RawWebSocket, Target, bool)> {
+    if !MOBILE_NETWORK.load(Ordering::Relaxed) {
+        return connect_inner(flight, targets, path, group, label, what, quiet).await;
+    }
+    let scheduler = crate::mobile_scheduler::current();
+    tokio::select! {
+        biased;
+        _ = scheduler.stop.cancelled() => None,
+        result = async {
+            // Chat admission covers the entire shared lookup. Media admission
+            // covers each dial so queued first attempts can pass retries.
+            let _chat = if is_media_group(group) { None } else {
+                Some(tokio::time::timeout(Duration::from_secs(3), scheduler.chat(quiet)).await.ok()??)
+            };
+            connect_inner(flight, targets, path, group, label, what, quiet).await
+        } => result,
+    }
+}
+
+async fn connect_inner(
     flight: &str,
     targets: &[Target],
     path: &str,

@@ -1,3 +1,4 @@
+mod mobile_scheduler;
 mod media_metrics;
 mod transfer_report;
 mod tls;
@@ -102,7 +103,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.2.8.5-rc5");
+    linfo!("Rust diagnostics build: 1.3.0-alpha1");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -111,6 +112,7 @@ pub unsafe extern "C" fn StartProxy(
     CF_AUTO_MODE.store(true, Ordering::Relaxed);
     *ACTIVE_STRATEGY_ID.write() = "automatic".to_string();
     cfproxy::clear_cfproxy_429_cooldowns();
+    mobile_scheduler::reset();
     cf_routes::reset();
     proxy::reset_tcp_port_pref();
     cfproxy::clear_doh_cache();
@@ -243,6 +245,7 @@ fn reset_network_failures() {
     proxy::reset_tcp_port_pref();
     cfproxy::clear_doh_cache();
     cfproxy::clear_cfproxy_429_cooldowns();
+    mobile_scheduler::reset();
     cf_routes::reset();
     media_cf::MEDIA_CF_GATE.reset();
 }
@@ -338,10 +341,20 @@ pub extern "C" fn AutoSelectMobileStrategy() -> *mut c_char {
         let Some(state) = state.as_ref() else { return status("not_running"); };
         (state.cancel_tasks.clone(), NETWORK_EPOCH.load(Ordering::SeqCst))
     };
+    // Give real traffic the first opportunity to establish a session.
+    let scheduler = mobile_scheduler::current();
     let report = runtime().block_on(async {
         tokio::select! {
+            biased;
+            _ = scheduler.stop.cancelled() => None,
             _ = cancel.cancelled() => None,
-            result = tokio::time::timeout(std::time::Duration::from_secs(30), strategy_benchmark::benchmark()) => result.ok(),
+            result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                while media_metrics::connecting() > 0 || media_metrics::waiting() > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                strategy_benchmark::mobile_benchmark().await
+            }) => result.ok(),
         }
     });
     let Some(report) = report else { return status("probe_canceled"); };

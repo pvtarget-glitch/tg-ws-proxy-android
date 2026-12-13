@@ -1289,6 +1289,8 @@ where
     let cancel_token_down = cancel_token.clone();
     let down_bytes = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let down_packets = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let client_bytes = Arc::new(AtomicU64::new(0));
+    let client_bytes_c = client_bytes.clone();
     let down_bytes_c = down_bytes.clone();
     let down_packets_c = down_packets.clone();
     let first_down_c = first_down_ms.clone();
@@ -1361,6 +1363,7 @@ where
                 break;
             }
             if is_media {
+                client_bytes_c.fetch_add(n as u64, Ordering::Relaxed);
                 crate::media_metrics::delivered(n);
                 crate::transfer_report::delivered(ws_down.diagnostic_id(), n);
             }
@@ -1409,6 +1412,9 @@ where
             else if close_reason.starts_with("client:") { "client_io" }
             else if client_eof.load(Ordering::Relaxed) { "client_eof" }
             else if idle { "idle" } else { "unknown" };
+        linfo!("ARCH MEDIA event=delivery ws_id={} payload_bytes={} assembled_bytes={} client_bytes={} payload_idle_ms={}",
+            ws.diagnostic_id(), ws.payload_bytes(), down_bytes.load(Ordering::Relaxed),
+            client_bytes.load(Ordering::Relaxed), ws.payload_idle_ms());
         linfo!("ARCH MEDIA event=transfer_end ws_id={} dc={} origin={} {}",
             ws.diagnostic_id(), dc, origin, progress.lock().summary(elapsed_ms()));
         if let Some(session) = measurement.as_ref() {
@@ -1981,7 +1987,7 @@ where
 {
     let started = tokio::time::Instant::now();
     let deadline = (is_media && MOBILE_NETWORK.load(Ordering::Relaxed))
-        .then(|| started + Duration::from_secs(8));
+        .then(|| started + Duration::from_millis(8000 + rand::random::<u64>() % 1501));
     let mut prefix = Vec::<u8>::new();
     macro_rules! setup {
         ($future:expr) => {{

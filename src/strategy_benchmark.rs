@@ -154,7 +154,15 @@ fn best_id(results: &[StrategyResult]) -> String {
 }
 
 pub async fn benchmark() -> String {
-    let lanes = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+    benchmark_with_limit(PROBE_CONCURRENCY).await
+}
+
+pub async fn mobile_benchmark() -> String {
+    benchmark_with_limit(1).await
+}
+
+async fn benchmark_with_limit(limit: usize) -> String {
+    let lanes = Arc::new(Semaphore::new(limit));
     let mut tasks = tokio::task::JoinSet::new();
     for (index, c) in candidates().into_iter().enumerate() {
         let lanes = lanes.clone();
