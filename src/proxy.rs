@@ -1338,6 +1338,10 @@ where
                 }
             };
             unfinished += data.len() as u64;
+            if let Some(c) = cursor.as_ref() {
+                crate::transfer_report::message(ws_down.diagnostic_id(), unfinished,
+                    c.expected(), c.complete, !data.is_empty());
+            }
             if cursor.as_ref().map_or(true, |c| c.complete) {
                 down_packets_c.fetch_add(1, Ordering::Relaxed);
                 complete_bytes_c.fetch_add(unfinished, Ordering::Relaxed);
@@ -2041,7 +2045,24 @@ where
         linfo!("ARCH MEDIA_CF event=worker_preferred dc={} configured_workers={} public_media_flag={}",
             dc, worker_domains.len(), CF_MEDIA.load(Ordering::Relaxed));
     }
-    // Bound only concurrent media connection setup, not active transfers.
+    // Separate lifetime lease and handshake permits. Keep the former across
+    // Worker/public fallback and relay, including all early return paths.
+    let scheduler = crate::mobile_scheduler::current();
+    let _session = if media_cf_requested && deadline.is_some() {
+        let lease = match bounded_media_setup(deadline, setup_while_connected(
+            &mut conn_read, &mut prefix, &cancel_token, scheduler.sessions.acquire(&scheduler.stop),
+        )).await {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return false,
+            Err(e) => {
+                linfo!("ARCH MEDIA event=lease_cancelled reason={:?} wait_ms={} [{}]",
+                    e.kind(), started.elapsed().as_millis(), label);
+                return false;
+            }
+        };
+        Some(lease)
+    } else { None };
+    // Handshake permits are released as soon as the relay starts.
     // A saturated setup queue is not an upstream failure.
     let mut media_cf_permit = if media_cf_requested {
         let queued_at = std::time::Instant::now();

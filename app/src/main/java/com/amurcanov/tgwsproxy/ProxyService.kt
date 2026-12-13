@@ -495,6 +495,11 @@ class ProxyService : Service() {
                 _mobileStrategyStatus.value = if (cellular) "monitoring" else ""
                 healthWindowAt = 0L
                 lastMobileProbeAt = Long.MIN_VALUE / 2
+                val mediaLimit = runBlocking {
+                    withTimeout(5000L) { SettingsStore(applicationContext).mobileMediaLimit.first() }
+                }
+                NativeProxy.setMediaSessionLimit(mediaLimit)
+                Log.i(TAG, "ARCH MEDIA event=session_limit mode=$mediaLimit cellular=$cellular")
                 NativeProxy.setPoolSize(poolSize)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
                 // Use persisted configuration before native StartProxy, not

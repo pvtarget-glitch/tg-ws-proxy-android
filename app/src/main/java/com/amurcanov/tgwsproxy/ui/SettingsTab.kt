@@ -69,6 +69,7 @@ fun SettingsTab(settingsStore: SettingsStore) {
     val savedPort by settingsStore.port.collectAsStateWithLifecycle(initialValue = "1443")
     val savedSecret by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
     val cfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
+    val mediaLimit by settingsStore.mobileMediaLimit.collectAsStateWithLifecycle(initialValue = 1)
     val cfMedia by settingsStore.cfMediaExperimental.collectAsStateWithLifecycle(initialValue = true)
     val personalWorker by settingsStore.personalCfWorker.collectAsStateWithLifecycle(initialValue = "")
     var portText by rememberSaveable(savedPort) { mutableStateOf(savedPort) }
@@ -100,6 +101,20 @@ fun SettingsTab(settingsStore: SettingsStore) {
     ) {
         Text(stringResource(com.amurcanov.tgwsproxy.R.string.settings),
             style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        AppSectionCard {
+            Text("Медиа в мобильной сети", fontWeight = FontWeight.SemiBold)
+            Text("Лимит соединений WebSocket с учётом подключения и передачи. Один файл может занимать несколько соединений.",
+                style = MaterialTheme.typography.bodySmall)
+            for ((value, label) in listOf(1 to "Авто · 3–5", 2 to "2 соединения", 4 to "4 соединения", 0 to "Без лимита сессий · Alpha 2")) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = mediaLimit == value, enabled = !isRunning,
+                        onClick = { scope.launch { settingsStore.saveMobileMediaLimit(value) } })
+                    Text(label)
+                }
+            }
+            Text(if (isRunning) "Для изменения останови прокси." else "Настройка применяется при запуске.",
+                style = MaterialTheme.typography.bodySmall)
+        }
         AppSectionCard {
             Text("Порт и секрет прокси", fontWeight = FontWeight.SemiBold)
             OutlinedTextField(

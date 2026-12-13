@@ -1,4 +1,4 @@
-//! Mobile WS setup only. A permit never owns a live relay or its payload.
+//! Separate mobile setup quotas and lifetime media admission.
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -14,6 +14,7 @@ const CHAT: usize = 3;
 
 pub struct Scheduler {
     pub stop: CancellationToken,
+    pub sessions: Arc<crate::media_limit::Gate>,
     media: Semaphore,
     retry: Semaphore,
     chat: Semaphore,
@@ -37,6 +38,7 @@ impl Scheduler {
     fn new() -> Self {
         Self {
             stop: CancellationToken::new(),
+            sessions: Arc::new(crate::media_limit::Gate::configured()),
             media: Semaphore::new(MEDIA),
             retry: Semaphore::new(RETRIES),
             chat: Semaphore::new(CHAT),
@@ -94,6 +96,16 @@ static CURRENT: Lazy<RwLock<Arc<Scheduler>>> =
     Lazy::new(|| RwLock::new(Arc::new(Scheduler::new())));
 
 pub fn current() -> Arc<Scheduler> { CURRENT.read().clone() }
+
+pub fn network_changed() {
+    // Drop old setup work, but keep counting surviving active mobile relays.
+    let mut current = CURRENT.write();
+    let mut fresh = Scheduler::new();
+    fresh.sessions = current.sessions.clone();
+    let old = std::mem::replace(&mut *current, Arc::new(fresh));
+    drop(current);
+    old.stop.cancel();
+}
 
 pub fn reset() {
     let old = std::mem::replace(&mut *CURRENT.write(), Arc::new(Scheduler::new()));

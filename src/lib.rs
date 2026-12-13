@@ -1,3 +1,4 @@
+mod media_limit;
 mod mobile_scheduler;
 mod media_metrics;
 mod transfer_report;
@@ -103,7 +104,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.3.0-alpha2");
+    linfo!("Rust diagnostics build: 1.3.0-alpha3");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -245,7 +246,7 @@ fn reset_network_failures() {
     proxy::reset_tcp_port_pref();
     cfproxy::clear_doh_cache();
     cfproxy::clear_cfproxy_429_cooldowns();
-    mobile_scheduler::reset();
+    mobile_scheduler::network_changed();
     cf_routes::reset();
     media_cf::MEDIA_CF_GATE.reset();
 }

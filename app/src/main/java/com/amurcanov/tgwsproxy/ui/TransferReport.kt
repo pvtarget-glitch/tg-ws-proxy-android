@@ -68,6 +68,16 @@ private fun Details(data: JSONObject) {
     val dc = data.getJSONArray("dc")
     val bands = data.getJSONArray("bands")
     val gaps = data.getJSONArray("gaps")
+    data.optJSONArray("sessions")?.let { sessions ->
+        val mode = when (sessions.optInt(0)) {
+            0 -> "без лимита"
+            1 -> "авто 3–5"
+            else -> sessions.optInt(0).toString()
+        }
+        Metric("Лимит на мобильной сети", mode)
+        Metric("Занято мест / ждут места", "${sessions.optInt(1)} / ${sessions.optInt(2)}")
+        Metric("Получали данные за 3 с", data.optInt("flowing").toString())
+    }
     Metric("В очереди на подключение", data.optInt("waiting").toString())
     Metric("Подключаются", data.optInt("connecting").toString())
     Metric("Из них ждут сетевой попытки", data.optInt("dial_queue").toString())
@@ -102,10 +112,19 @@ private fun Details(data: JSONObject) {
         if (n > 0) Metric("${band(i)} · $n зам.", "${row.getLong(1) / n} / ${row.getLong(2)}")
     }
     Heading("Скорость соединений за 5 с")
+    Text("Прогресс относится к сообщению WebSocket. Размер файла Telegram неизвестен.", style = MaterialTheme.typography.bodySmall)
     if (live.length() == 0) Text("Нет активных соединений")
     for (i in 0 until live.length()) {
         val row = live.getJSONArray(i)
         Metric("DC${row.getInt(1)} · #${row.getLong(0)}", speed(row.getLong(2)))
+        val partial = row.optLong(4)
+        val expected = row.optLong(5)
+        val idle = if (row.isNull(6)) "нет данных" else "%.1f с назад".format(row.optLong(6) / 1000.0)
+        Text("Последние данные · $idle   Завершено · ${row.optLong(7)}", style = MaterialTheme.typography.bodySmall)
+        if (partial > 0) {
+            val size = if (expected > 0) "$partial из $expected Б · ${partial * 100 / expected}%" else "$partial Б · размер пока неизвестен"
+            Text(size, style = MaterialTheme.typography.bodySmall)
+        }
     }
     Heading("Дата-центры")
     for (i in 0 until dc.length()) {

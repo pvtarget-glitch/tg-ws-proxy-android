@@ -14,6 +14,7 @@ interface ProxyLibrary : Library {
     fun NetworkChanged(): Int
     fun SetMobileNetwork(v: Int)
     fun AutoSelectMobileStrategy(): Pointer?
+    fun SetMediaSessionLimit(limit: Int)
     fun SetPoolSize(size: Int)
     fun SetBufferSizeKb(kb: Int)
     fun SetCfProxyCacheDir(cacheDir: String)
@@ -67,6 +68,8 @@ object NativeProxy {
     /** Manually apply one known transport profile; 1=success, 0=invalid. */
     fun applyStrategy(id: String): Boolean =
         ProxyLibrary.INSTANCE.ApplyStrategy(id) == 1
+
+    fun setMediaSessionLimit(limit: Int) = ProxyLibrary.INSTANCE.SetMediaSessionLimit(limit)
 
     fun setPoolSize(size: Int) {
         ProxyLibrary.INSTANCE.SetPoolSize(size)

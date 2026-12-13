@@ -37,6 +37,11 @@ struct Stream {
     dc: i32,
     totals: Windows,
     recent: VecDeque<(u64, u64)>,
+    last_input: Option<u64>,
+    partial: u64,
+    expected: Option<u64>,
+    completed: u64,
+    max_gap: u64,
 }
 
 #[derive(Default)]
@@ -93,6 +98,29 @@ impl Report {
         stream.recent.back_mut().unwrap().1 += n;
     }
 
+    fn message(&mut self, id: u64, now: u64, bytes: u64, expected: Option<u64>, complete: bool, input: bool) {
+        let Some(s) = self.live.get_mut(&id) else { return };
+        if input {
+            if let Some(last) = s.last_input {
+                s.max_gap = s.max_gap.max(now.saturating_sub(last));
+            }
+            s.last_input = Some(now);
+        }
+        if complete {
+            s.completed += 1;
+            s.partial = 0;
+            s.expected = None;
+        } else {
+            s.partial = bytes;
+            s.expected = expected;
+        }
+    }
+
+    fn flowing(&self, now: u64) -> usize {
+        self.live.values().filter(|s| s.last_input.is_some_and(|last|
+            now.saturating_sub(last) < 3000)).count()
+    }
+
     fn reply(&mut self, ms: u64) {
         let row = &mut self.gaps[band(self.live.len() as u64)];
         row[0] += 1;
@@ -120,11 +148,14 @@ impl Report {
             let bytes: u64 = s.recent.iter()
                 .filter(|(t,_)| *t < age && *t >= age.saturating_sub(5))
                 .map(|(_,n)| *n).sum();
-            json!([id, s.dc, bytes / age.clamp(1,5), s.totals.bytes])
+            json!([id, s.dc, bytes / age.clamp(1,5), s.totals.bytes,
+                s.partial, s.expected, s.last_input.map(|t| now.saturating_sub(t)), s.completed])
         }).collect();
         let dc: Vec<_> = self.dc.iter().map(|(id, d)|
             json!([id, d.sessions, d.bytes, d.remote_errors])).collect();
         json!({"seconds":age, "rates":self.totals.rates(now), "graph":graph,
+            "sessions":crate::mobile_scheduler::current().sessions.stats(),
+            "flowing":self.flowing(now),
             "dial_queue":crate::mobile_scheduler::current().queued(),
             "waiting":crate::media_metrics::waiting(), "connecting":crate::media_metrics::connecting(),
             "pending":crate::media_metrics::pending(), "sending":last_senders, "peak_sending":peak_senders, "bands":bands, "live":live, "dc":dc, "gaps":self.gaps})
@@ -146,6 +177,9 @@ impl Session {
         if let Some(s) = report.live.remove(&self.0) {
             if remote { report.dc.entry(s.dc).or_default().remote_errors += 1; }
             let rates = s.totals.rates(ms());
+            crate::linfo!("ARCH MEDIA event=message_end ws_id={} completed={} partial_bytes={} expected_bytes={} input_idle_ms={} max_gap_ms={}",
+                self.0, s.completed, s.partial, s.expected.map_or(-1, |v| v as i64),
+                s.last_input.map_or(-1, |t| ms().saturating_sub(t) as i64), s.max_gap);
             crate::linfo!("ARCH MEDIA event=stream_report ws_id={} dc={} bytes={} first5_Bps={} next60_Bps={}",
                 self.0, s.dc, s.totals.bytes, rates[0].map_or(-1, |v| v as i64),
                 rates[1].map_or(-1, |v| v as i64));
@@ -154,6 +188,10 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) { REPORT.lock().live.remove(&self.0); }
+}
+pub fn flowing() -> usize { REPORT.lock().flowing(ms()) }
+pub fn message(id: u64, bytes: u64, expected: Option<u64>, complete: bool, input: bool) {
+    REPORT.lock().message(id, ms(), bytes, expected, complete, input);
 }
 pub fn delivered(id: u64, n: usize) { REPORT.lock().add(id, ms(), n as u64); }
 pub fn reply(id: u64, gap: u64) {
@@ -165,7 +203,13 @@ pub fn reset(network_change: bool) {
     let mut r = REPORT.lock();
     let mut next = Report::default();
     if network_change {
-        for (&id, s) in &r.live { next.open(id, s.dc); }
+        for (&id, s) in &r.live {
+            next.open(id, s.dc);
+            if let Some(stream) = next.live.get_mut(&id) {
+                stream.partial = s.partial;
+                stream.expected = s.expected;
+            }
+        }
     }
     if r.totals.bytes > 0 {
         crate::linfo!("ARCH MEDIA event=report network_change={} data={}", network_change, r.snapshot(ms()));
@@ -223,4 +267,23 @@ mod tests {
         assert_eq!(v["dc"][0], json!([4,1,20000,0]));
         assert_eq!(v["live"][0][2], 0);
     }
+}
+
+#[test]
+fn alpha3_partial_fragment_final_size_and_idle() {
+    let mut r = Report::default();
+    r.open(17, 2);
+    r.message(17, 1000, 100, None, false, true);
+    assert!(r.snapshot(1200)["live"][0][5].is_null());
+    r.message(17, 1300, 125, Some(250), false, true);
+    let snap = r.snapshot(3000);
+    assert_eq!(snap["live"][0][4], 125);
+    assert_eq!(snap["live"][0][5], 250);
+    assert_eq!(snap["live"][0][6], 1700);
+    assert_eq!(r.flowing(4299), 1);
+    assert_eq!(r.flowing(4300), 0);
+    r.message(17, 7000, 250, Some(250), true, true);
+    assert_eq!(r.live[&17].max_gap, 5700);
+    assert_eq!(r.live[&17].partial, 0);
+    assert_eq!(r.live[&17].completed, 1);
 }

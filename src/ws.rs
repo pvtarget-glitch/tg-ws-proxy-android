@@ -769,6 +769,11 @@ pub(crate) struct MediaCursor {
 }
 
 impl MediaCursor {
+    // A non-final fragment gives no reliable size for the entire message.
+    pub(crate) fn expected(&self) -> Option<u64> {
+        (!self.fragmented).then_some(self.message_bytes)
+    }
+
     async fn read<R: AsyncRead + Unpin>(
         &mut self, reader: &mut BufReader<R>, progress: &PayloadProgress,
     ) -> Result<(u8, Vec<u8>, bool), WsError> {
