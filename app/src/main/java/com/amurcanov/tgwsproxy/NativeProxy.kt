@@ -19,6 +19,7 @@ interface ProxyLibrary : Library {
     fun SetBufferSizeKb(kb: Int)
     fun SetCfProxyCacheDir(cacheDir: String)
     fun SetCfProxyConfig(enabled: Int, priority: Int, userDomain: String)
+    fun SetTelegramMediaTrial(enabled: Int)
     fun SetCfMediaEnabled(enabled: Int)
     fun SetCfWorkerDomains(domains: String)
     fun SetUpstreamSocks5(addr: String, mode: Int): Int
@@ -89,6 +90,10 @@ object NativeProxy {
             if (priority) 1 else 0,
             userDomain
         )
+    }
+
+    fun setTelegramMediaTrial(enabled: Boolean) {
+        ProxyLibrary.INSTANCE.SetTelegramMediaTrial(if (enabled) 1 else 0)
     }
 
     fun setCfMediaEnabled(enabled: Boolean) {

@@ -70,6 +70,7 @@ fun SettingsTab(settingsStore: SettingsStore) {
     val savedSecret by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
     val cfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
     val mediaLimit by settingsStore.mobileMediaLimit.collectAsStateWithLifecycle(initialValue = 1)
+    val directMedia by settingsStore.directMedia.collectAsStateWithLifecycle(initialValue = false)
     val cfMedia by settingsStore.cfMediaExperimental.collectAsStateWithLifecycle(initialValue = true)
     val personalWorker by settingsStore.personalCfWorker.collectAsStateWithLifecycle(initialValue = "")
     var portText by rememberSaveable(savedPort) { mutableStateOf(savedPort) }
@@ -159,6 +160,19 @@ fun SettingsTab(settingsStore: SettingsStore) {
             }
             Text("WebSocket: TLS 443 (OpenSSL), при отказе в автоматическом режиме — HTTP 80.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        AppSectionCard {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Медиа напрямую через Telegram", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                Switch(checked = directMedia, enabled = !isRunning,
+                    onCheckedChange = { value -> scope.launch { settingsStore.saveDirectMedia(value) } })
+            }
+            Text("Эксперимент для мобильной сети без регистрации. Одно соединение на дата-центр пробует Telegram по TLS 443. Остальные используют обычный маршрут. При ошибке подключения вернёмся к CF.", style = MaterialTheme.typography.bodySmall)
+            Text(when {
+                isRunning -> "Для изменения остановите прокси."
+                !cfEnabled || (!cfMedia && personalWorker.isBlank()) -> "Для эксперимента включите Cloudflare CDN и CF для медиа как резерв."
+                else -> "Личный Worker не требуется. В режиме только порта 80 эксперимент пропускается."
+            }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         CfWorkerWizardCard(personalWorker) { showWorkerWizard = true }
     }

@@ -61,6 +61,7 @@ pub fn upstream_for(media: bool) -> Option<UpstreamSocks5> {
 
 pub const DEFAULT_PORT: u16 = 1443;
 pub const TCP_NODELAY: bool = true;
+pub static TELEGRAM_MEDIA_TRIAL: AtomicBool = AtomicBool::new(false);
 pub static MOBILE_NETWORK: AtomicBool = AtomicBool::new(false);
 pub const MOBILE_DIAL_TIMEOUT: Duration = Duration::from_secs(6);
 pub const DEFAULT_RECV_BUF: usize = 512 * 1024;

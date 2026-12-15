@@ -36,6 +36,7 @@ class SettingsStore(private val context: Context) {
         val DC4 = stringPreferencesKey("dc4")
         val PORT = stringPreferencesKey("port")
         val BIND_IP = stringPreferencesKey("bind_ip")
+        val DIRECT_MEDIA = booleanPreferencesKey("telegram_media_trial")
         val MEDIA_LIMIT = intPreferencesKey("mobile_media_sessions")
         val POOL_SIZE = intPreferencesKey("pool_size")
         val CFPROXY_ENABLED = booleanPreferencesKey("cfproxy_enabled")
@@ -91,6 +92,11 @@ class SettingsStore(private val context: Context) {
     val dc203m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc203m")] ?: "" }
     val port: Flow<String> = context.dataStore.data.map { it[Keys.PORT] ?: "1443" }
     val bindIp: Flow<String> = context.dataStore.data.map { it[Keys.BIND_IP] ?: "127.0.0.1" }
+    val directMedia: Flow<Boolean> = context.dataStore.data.map { it[Keys.DIRECT_MEDIA] ?: false }
+    suspend fun saveDirectMedia(value: Boolean) {
+        context.dataStore.edit { it[Keys.DIRECT_MEDIA] = value }
+    }
+
     val mobileMediaLimit: Flow<Int> = context.dataStore.data.map { it[Keys.MEDIA_LIMIT] ?: 1 }
     suspend fun saveMobileMediaLimit(limit: Int) {
         require(limit in listOf(0, 1, 2, 4))

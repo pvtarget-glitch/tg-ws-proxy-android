@@ -9,6 +9,7 @@ pub mod config;
 pub mod crypto;
 pub mod faketls;
 pub mod proxy;
+mod telegram_media;
 pub mod ws;
 pub mod balancer;
 pub mod cf_routes;
@@ -104,7 +105,7 @@ pub unsafe extern "C" fn StartProxy(
     let is_verbose = verbose != 0;
 
     init_logging(is_verbose);
-    linfo!("Rust diagnostics build: 1.3.0-alpha4");
+    linfo!("Rust diagnostics build: 1.4.0-alpha1");
     NETWORK_EPOCH.fetch_add(1, Ordering::SeqCst);
     strategy_benchmark::reset_mobile_auto();
     DIRECT_STRATEGY_MODE.store(0, Ordering::Relaxed);
@@ -471,6 +472,11 @@ pub unsafe extern "C" fn SetUpstreamSocks5(addr: *const c_char, mode: c_int) -> 
     };
     *UPSTREAM_SOCKS5.write() = next;
     1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn SetTelegramMediaTrial(enabled: c_int) {
+    TELEGRAM_MEDIA_TRIAL.store(enabled != 0, Ordering::Relaxed);
 }
 
 /// Experimental media CF fallback. Must be configured before StartProxy.

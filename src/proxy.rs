@@ -2062,6 +2062,52 @@ where
         };
         Some(lease)
     } else { None };
+    // Keep at least six seconds for the existing mobile fallback. Trial
+    // uses DNS and the same Telegram hostname for TLS and HTTP. Never
+    // retry after handing the encrypted client stream to the bridge.
+    if media_cf_requested && TELEGRAM_MEDIA_TRIAL.load(Ordering::Relaxed)
+        && !DISABLE_SECURE.load(Ordering::Relaxed)
+        && deadline.is_some_and(|end| end > tokio::time::Instant::now() + Duration::from_millis(7800))
+    {
+        if let Some(trial) = scheduler.direct_media.try_start(dc) {
+            let budget = Duration::from_millis(1800);
+            let host = trial.host.as_str();
+            let connect = async {
+                let ws = ws_connect_explicit(host, host, WS_PATH, budget, None, true, false).await?;
+                ws.send(relay_init).await.map_err(|_| WsError::Other("init".into()))?;
+                Ok::<_, WsError>(ws)
+            };
+            let result = setup!(async {
+                tokio::select! {
+                    biased;
+                    _ = scheduler.stop.cancelled() => None,
+                    r = tokio::time::timeout(budget, connect) => Some(r.unwrap_or(Err(WsError::Timeout))),
+                }
+            });
+            match result {
+                None => return false,
+                Some(Ok(ws)) => {
+                    linfo!("ARCH TG_DIRECT event=ready dc={} host={} ws_id={} setup_ms={}",
+                        dc, host, ws.diagnostic_id(), started.elapsed().as_millis());
+                    let outcome = bridge_ws(
+                        std::io::Cursor::new(prefix).chain(conn_read), conn_write, ws, label, dc, true,
+                        splitter.or_else(|| MsgSplitter::new(relay_init, proto)),
+                        clt_dec.clone_state(), clt_enc.clone_state(),
+                        tg_enc.clone_state(), tg_dec.clone_state(), cancel_token,
+                    ).await;
+                    let failed = outcome.down_bytes == 0 &&
+                        (outcome.up_bytes > 0 || outcome.close_reason.starts_with("upstream:"));
+                    if failed { trial.failed(); }
+                    linfo!("ARCH TG_DIRECT event=end dc={} down_bytes={} cooldown={}", dc, outcome.down_bytes, failed);
+                    return true;
+                }
+                Some(Err(err)) => {
+                    trial.failed();
+                    linfo!("ARCH TG_DIRECT event=fallback dc={} host={} reason={} cooldown_secs=90", dc, host, err.compact());
+                }
+            }
+        }
+    }
     // Handshake permits are released as soon as the relay starts.
     // A saturated setup queue is not an upstream failure.
     let mut media_cf_permit = if media_cf_requested {

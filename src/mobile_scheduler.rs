@@ -13,6 +13,7 @@ const RETRIES: usize = 2;
 const CHAT: usize = 3;
 
 pub struct Scheduler {
+    pub direct_media: crate::telegram_media::Routes,
     pub stop: CancellationToken,
     pub sessions: Arc<crate::media_limit::Gate>,
     media: Semaphore,
@@ -38,6 +39,7 @@ impl Scheduler {
     fn new() -> Self {
         Self {
             stop: CancellationToken::new(),
+            direct_media: Default::default(),
             sessions: Arc::new(crate::media_limit::Gate::configured()),
             media: Semaphore::new(MEDIA),
             retry: Semaphore::new(RETRIES),

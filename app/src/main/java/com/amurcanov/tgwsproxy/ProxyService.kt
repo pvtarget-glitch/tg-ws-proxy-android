@@ -499,6 +499,11 @@ class ProxyService : Service() {
                     withTimeout(5000L) { SettingsStore(applicationContext).mobileMediaLimit.first() }
                 }
                 NativeProxy.setMediaSessionLimit(mediaLimit)
+                val directMedia = runBlocking {
+                    withTimeout(5000L) { SettingsStore(applicationContext).directMedia.first() }
+                }
+                NativeProxy.setTelegramMediaTrial(directMedia)
+                Log.i(TAG, "ARCH TG_DIRECT event=config enabled=$directMedia cellular=$cellular")
                 Log.i(TAG, "ARCH MEDIA event=session_limit mode=$mediaLimit cellular=$cellular")
                 NativeProxy.setPoolSize(poolSize)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
